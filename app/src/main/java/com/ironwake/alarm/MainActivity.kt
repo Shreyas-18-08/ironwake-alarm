@@ -4,7 +4,6 @@ package com.ironwake.alarm
 import android.Manifest
 import android.app.AlarmManager
 import android.app.TimePickerDialog
-import android.content.ComponentName
 import android.content.Context
 import kotlinx.coroutines.delay
 import android.content.Intent
@@ -13,8 +12,8 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.os.PowerManager
+import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
 
@@ -28,8 +27,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -107,31 +104,6 @@ class MainActivity : ComponentActivity() {
 // ================================================================
 // GENERAL HELPERS
 // ================================================================
-
-private fun isAccessibilityServiceEnabled(
-    context: Context
-): Boolean {
-
-    return try {
-
-        val enabledServices = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-
-        val expected = ComponentName(
-            context,
-            PowerMenuGuardService::class.java
-        ).flattenToString()
-
-        enabledServices.split(':').any {
-            it.equals(expected, ignoreCase = true)
-        }
-
-    } catch (_: Exception) {
-        false
-    }
-}
 
 private fun copyAudioToPrivateStorage(
     context: Context,
@@ -276,6 +248,44 @@ private fun repeatDaysText(alarm: AlarmItem): String {
         .ifBlank { "NO REPEAT DAYS" }
 }
 
+private const val TIME_FORMAT_SYSTEM = "system"
+private const val TIME_FORMAT_12 = "12"
+private const val TIME_FORMAT_24 = "24"
+private const val DISPLAY_PREFS = "ironwake_display_preferences"
+private const val KEY_TIME_FORMAT = "time_format"
+
+private fun loadTimeFormat(context: Context): String =
+    context.getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE)
+        .getString(KEY_TIME_FORMAT, TIME_FORMAT_SYSTEM) ?: TIME_FORMAT_SYSTEM
+
+private fun saveTimeFormat(context: Context, format: String) {
+    context.getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE)
+        .edit().putString(KEY_TIME_FORMAT, format).apply()
+}
+
+private fun uses24HourTime(context: Context, format: String): Boolean =
+    when (format) {
+        TIME_FORMAT_12 -> false
+        TIME_FORMAT_24 -> true
+        else -> android.text.format.DateFormat.is24HourFormat(context)
+    }
+
+private fun formatAlarmTime(hour: Int, minute: Int, is24Hour: Boolean): String {
+    val pattern = if (is24Hour) "HH:mm" else "h:mm a"
+    val calendar = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, hour)
+        set(Calendar.MINUTE, minute)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    return SimpleDateFormat(pattern, Locale.getDefault()).format(calendar.time)
+}
+
+private fun formatCurrentTime(timeMillis: Long, is24Hour: Boolean): String {
+    val pattern = if (is24Hour) "HH:mm:ss" else "h:mm:ss a"
+    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timeMillis))
+}
+
 // ================================================================
 // DASHBOARD
 // ================================================================
@@ -308,6 +318,10 @@ private fun IronWakeDashboard() {
     var testConfirmationVisible by remember {
         mutableStateOf(false)
     }
+
+    var timeSettingsVisible by remember { mutableStateOf(false) }
+    var timeFormat by remember { mutableStateOf(loadTimeFormat(context)) }
+    val is24Hour = uses24HourTime(context, timeFormat)
 
     // Live clock
     LaunchedEffect(Unit) {
@@ -350,10 +364,6 @@ private fun IronWakeDashboard() {
         }
         .minByOrNull { it.second }
 
-    val clockFormat = remember {
-        SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-    }
-
     val dateFormat = remember {
         SimpleDateFormat("EEEE, dd MMMM yyyy", Locale.getDefault())
     }
@@ -363,6 +373,7 @@ private fun IronWakeDashboard() {
             .fillMaxSize()
             .background(IW_BACKGROUND)
             .systemBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
     ) {
 
@@ -457,7 +468,7 @@ private fun IronWakeDashboard() {
                 Spacer(Modifier.height(4.dp))
 
                 Text(
-                    clockFormat.format(Date(currentTime)),
+                    formatCurrentTime(currentTime, is24Hour),
                     color = Color.White,
                     fontSize = 42.sp,
                     fontWeight = FontWeight.Black,
@@ -511,7 +522,7 @@ private fun IronWakeDashboard() {
 
                         Text(
                             SimpleDateFormat(
-                                "EEE • HH:mm",
+                                if (is24Hour) "EEE • HH:mm" else "EEE • h:mm a",
                                 Locale.getDefault()
                             ).format(Date(it.second)),
                             color = IW_BLUE,
@@ -568,10 +579,10 @@ private fun IronWakeDashboard() {
         Spacer(Modifier.height(12.dp))
 
         // --------------------------------------------------------
-        // HARDWARE SHIELD
+        // ALARM PERMISSIONS
         // --------------------------------------------------------
 
-        ShieldPermissionsCard(context)
+        AlarmPermissionsCard(context)
 
         Spacer(Modifier.height(12.dp))
 
@@ -618,6 +629,24 @@ private fun IronWakeDashboard() {
                     fontWeight = FontWeight.Bold
                 )
             }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        OutlinedButton(
+            onClick = { timeSettingsVisible = true },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text(
+                "DISPLAY & TIME: " + when (timeFormat) {
+                    TIME_FORMAT_12 -> "12-HOUR"
+                    TIME_FORMAT_24 -> "24-HOUR"
+                    else -> "FOLLOW SYSTEM"
+                },
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
 
         Spacer(Modifier.height(12.dp))
@@ -677,85 +706,51 @@ private fun IronWakeDashboard() {
         Spacer(Modifier.height(8.dp))
 
         if (alarms.isEmpty()) {
-
             Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .height(120.dp),
                 contentAlignment = Alignment.Center
             ) {
-
                 Text(
                     "No alarms configured.\nCreate your first alarm.",
                     color = IW_MUTED,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
             }
-
         } else {
-
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 18.dp)
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-
-                items(
-                    alarms,
-                    key = { it.id }
-                ) { alarm ->
-
+                alarms.forEach { alarm ->
                     AlarmCard(
                         alarm = alarm,
-
+                        is24Hour = is24Hour,
                         onToggle = { enabled ->
-
                             val updated = alarms.map {
-
-                                if (it.id == alarm.id) {
-                                    it.copy(enabled = enabled)
-                                } else {
-                                    it
-                                }
+                                if (it.id == alarm.id) it.copy(enabled = enabled) else it
                             }
-
                             saveAndSchedule(updated)
                         },
-
                         onEdit = {
                             editingAlarm = alarm
                             editorVisible = true
                         },
-
                         onTest = {
-                            AlarmScheduler.triggerImmediately(
-                                context,
-                                alarm
-                            )
+                            AlarmScheduler.triggerImmediately(context, alarm)
                         },
-
                         onDelete = {
-
-                            AlarmScheduler.cancel(
-                                context,
-                                alarm.id
-                            )
-
-                            saveAndSchedule(
-                                alarms.filterNot {
-                                    it.id == alarm.id
-                                }
-                            )
+                            AlarmScheduler.cancel(context, alarm.id)
+                            saveAndSchedule(alarms.filterNot { it.id == alarm.id })
                         }
                     )
                 }
             }
         }
+
     }
 
-    // ------------------------------------------------------------
     // ALARM EDITOR
     // ------------------------------------------------------------
 
@@ -763,6 +758,7 @@ private fun IronWakeDashboard() {
 
         AlarmEditorDialog(
             alarm = editingAlarm,
+            is24Hour = is24Hour,
 
             onDismiss = {
                 editorVisible = false
@@ -771,29 +767,75 @@ private fun IronWakeDashboard() {
 
             onSave = { savedAlarm ->
 
-                val existing = alarms.any {
-                    it.id == savedAlarm.id
-                }
-
-                val updated = if (existing) {
-
+                val updated = if (editingAlarm != null) {
+                    val originalId = editingAlarm!!.id
                     alarms.map {
-                        if (it.id == savedAlarm.id) {
-                            savedAlarm
+                        if (it.id == originalId) {
+                            savedAlarm.copy(id = originalId)
                         } else {
                             it
                         }
                     }
-
                 } else {
-
-                    alarms + savedAlarm
+                    val safeNewAlarm = if (alarms.any { it.id == savedAlarm.id }) {
+                        savedAlarm.copy(id = AlarmStorage.createUniqueId(context))
+                    } else {
+                        savedAlarm
+                    }
+                    alarms + safeNewAlarm
                 }
 
                 saveAndSchedule(updated)
 
                 editorVisible = false
                 editingAlarm = null
+            }
+        )
+    }
+
+    // ------------------------------------------------------------
+    // DISPLAY & TIME SETTINGS
+    // ------------------------------------------------------------
+
+    if (timeSettingsVisible) {
+        AlertDialog(
+            onDismissRequest = { timeSettingsVisible = false },
+            containerColor = IW_CARD,
+            title = {
+                Text("DISPLAY & TIME", color = Color.White, fontWeight = FontWeight.Black)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Choose how times are displayed throughout IRONWAKE.",
+                        color = IW_MUTED,
+                        fontSize = 12.sp
+                    )
+                    listOf(
+                        TIME_FORMAT_SYSTEM to "Follow system",
+                        TIME_FORMAT_12 to "12-hour (AM / PM)",
+                        TIME_FORMAT_24 to "24-hour"
+                    ).forEach { (value, title) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = timeFormat == value,
+                                onClick = {
+                                    timeFormat = value
+                                    saveTimeFormat(context, value)
+                                }
+                            )
+                            Text(title, color = IW_TEXT, fontSize = 13.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { timeSettingsVisible = false }) {
+                    Text("DONE", color = IW_GREEN)
+                }
             }
         )
     }
@@ -920,21 +962,13 @@ private fun ShieldLogo() {
 }
 
 // ================================================================
-// HARDWARE SHIELD PERMISSIONS CARD
+// ALARM PERMISSIONS PERMISSIONS CARD
 // ================================================================
 
 @Composable
-private fun ShieldPermissionsCard(
-    context: Context
-) {
-
-    val alarmManager = context.getSystemService(
-        Context.ALARM_SERVICE
-    ) as AlarmManager
-
-    val powerManager = context.getSystemService(
-        Context.POWER_SERVICE
-    ) as PowerManager
+private fun AlarmPermissionsCard(context: Context) {
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
 
     var exactGranted by remember {
         mutableStateOf(
@@ -942,74 +976,34 @@ private fun ShieldPermissionsCard(
                 alarmManager.canScheduleExactAlarms()
         )
     }
-
     var notificationGranted by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                context.checkSelfPermission(
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
         )
     }
-
-    var batteryOptimized by remember {
-        mutableStateOf(
-            !powerManager.isIgnoringBatteryOptimizations(
-                context.packageName
-            )
-        )
+    var batteryExempt by remember {
+        mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName))
     }
 
-    var accessibilityGranted by remember {
-        mutableStateOf(
-            isAccessibilityServiceEnabled(context)
-        )
-    }
-
-    var shieldEnabled by remember {
-        mutableStateOf(
-            HardwareShieldPreferences.isEnabled(context)
-        )
-    }
-
-    // Refresh permission status whenever dashboard resumes.
     DisposableEffect(context) {
-
         val activity = context as? ComponentActivity
-
-        val observer = androidx.lifecycle.LifecycleEventObserver {
-                _, event ->
-
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-
                 exactGranted =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
                         alarmManager.canScheduleExactAlarms()
-
                 notificationGranted =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                        context.checkSelfPermission(
-                            Manifest.permission.POST_NOTIFICATIONS
-                        ) == PackageManager.PERMISSION_GRANTED
-
-                batteryOptimized =
-                    !powerManager.isIgnoringBatteryOptimizations(
-                        context.packageName
-                    )
-
-                accessibilityGranted =
-                    isAccessibilityServiceEnabled(context)
-
-                shieldEnabled =
-                    HardwareShieldPreferences.isEnabled(context)
+                        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                        PackageManager.PERMISSION_GRANTED
+                batteryExempt =
+                    powerManager.isIgnoringBatteryOptimizations(context.packageName)
             }
         }
-
         activity?.lifecycle?.addObserver(observer)
-
-        onDispose {
-            activity?.lifecycle?.removeObserver(observer)
-        }
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
 
     Surface(
@@ -1017,129 +1011,32 @@ private fun ShieldPermissionsCard(
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(
-                1.dp,
-                IW_BORDER,
-                RoundedCornerShape(18.dp)
-            )
+            .border(1.dp, IW_BORDER, RoundedCornerShape(18.dp))
     ) {
-
         Column(
             modifier = Modifier.padding(13.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-
             Text(
-                "HARDWARE SHIELD",
+                "ALARM PERMISSIONS",
                 color = Color.White,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Black,
                 letterSpacing = 1.sp
             )
-
             Text(
-                "Alarm reliability and device permissions",
+                "These settings can improve alarm reliability. Battery exemption is optional.",
                 color = IW_MUTED,
                 fontSize = 10.sp
             )
-
-            HorizontalDivider(
-                color = IW_BORDER
-            )
-
-            // Accessibility service switch
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-
-                Column(
-                    modifier = Modifier.weight(1f)
-                ) {
-
-                    Text(
-                        "Optional Accessibility Monitor",
-                        color = IW_TEXT,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Text(
-                        when {
-                            !accessibilityGranted ->
-                                "Android permission not enabled"
-                            shieldEnabled ->
-                                "Monitoring preference ON"
-                            else ->
-                                "Monitoring preference OFF"
-                        },
-                        color = if (
-                            accessibilityGranted && shieldEnabled
-                        ) IW_GREEN else IW_MUTED,
-                        fontSize = 10.sp
-                    )
-                }
-
-                Switch(
-                    checked = shieldEnabled,
-
-                    onCheckedChange = { enabled ->
-
-                        HardwareShieldPreferences.setEnabled(
-                            context,
-                            enabled
-                        )
-
-                        shieldEnabled = enabled
-
-                        if (
-                            enabled &&
-                            !accessibilityGranted
-                        ) {
-
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_ACCESSIBILITY_SETTINGS
-                                )
-                            )
-                        }
-                    }
-                )
-            }
-
-            if (!accessibilityGranted) {
-
-                OutlinedButton(
-                    onClick = {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_ACCESSIBILITY_SETTINGS
-                            )
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-
-                    Text(
-                        "OPEN ACCESSIBILITY SETTINGS",
-                        fontSize = 10.sp
-                    )
-                }
-            }
-
-            HorizontalDivider(
-                color = IW_BORDER
-            )
+            HorizontalDivider(color = IW_BORDER)
 
             PermissionStatusRow(
                 title = "Exact Alarms",
                 active = exactGranted,
                 buttonText = if (exactGranted) "GRANTED" else "ENABLE"
             ) {
-
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-
                     context.startActivity(
                         Intent(
                             Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
@@ -1148,42 +1045,26 @@ private fun ShieldPermissionsCard(
                     )
                 }
             }
-
             PermissionStatusRow(
                 title = "Notifications",
                 active = notificationGranted,
                 buttonText = if (notificationGranted) "GRANTED" else "ENABLE"
             ) {
-
                 context.startActivity(
                     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                        putExtra(
-                            Settings.EXTRA_APP_PACKAGE,
-                            context.packageName
-                        )
+                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
                     }
                 )
             }
-
             PermissionStatusRow(
                 title = "Battery Optimisation",
-                active = batteryOptimized,
-                buttonText = if (batteryOptimized) "OPTIMISED" else "EXEMPT"
+                active = batteryExempt,
+                buttonText = if (batteryExempt) "EXEMPT" else "OPTIMISED"
             ) {
-
                 context.startActivity(
-                    Intent(
-                        Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-                    )
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                 )
             }
-
-            Text(
-                "Battery exemption is optional. Android may still apply " +
-                    "device-specific background restrictions.",
-                color = IW_MUTED,
-                fontSize = 9.sp
-            )
         }
     }
 }
@@ -1249,6 +1130,7 @@ private fun PermissionStatusRow(
 @Composable
 private fun AlarmCard(
     alarm: AlarmItem,
+    is24Hour: Boolean,
     onToggle: (Boolean) -> Unit,
     onEdit: () -> Unit,
     onTest: () -> Unit,
@@ -1282,12 +1164,7 @@ private fun AlarmCard(
                 ) {
 
                     Text(
-                        String.format(
-                            Locale.US,
-                            "%02d:%02d",
-                            alarm.hour,
-                            alarm.minute
-                        ),
+formatAlarmTime(alarm.hour, alarm.minute, is24Hour),
                         color = if (alarm.enabled) Color.White else IW_MUTED,
                         fontSize = 32.sp,
                         fontWeight = FontWeight.Black,
@@ -1395,6 +1272,7 @@ private fun AlarmCard(
 @Composable
 private fun AlarmEditorDialog(
     alarm: AlarmItem?,
+    is24Hour: Boolean,
     onDismiss: () -> Unit,
     onSave: (AlarmItem) -> Unit
 ) {
@@ -1408,9 +1286,7 @@ private fun AlarmEditorDialog(
             val now = Calendar.getInstance()
 
             AlarmItem(
-                id = (
-                    System.currentTimeMillis() % Int.MAX_VALUE
-                ).toInt(),
+                id = AlarmStorage.createUniqueId(context),
                 hour = now.get(Calendar.HOUR_OF_DAY),
                 minute = (now.get(Calendar.MINUTE) + 2) % 60,
                 label = "Wake Up",
@@ -1685,7 +1561,7 @@ private fun AlarmEditorDialog(
                             },
                             hour,
                             minute,
-                            true
+                            is24Hour
                         ).show()
                     },
 
@@ -1697,12 +1573,7 @@ private fun AlarmEditorDialog(
                 ) {
 
                     Text(
-                        String.format(
-                            Locale.US,
-                            "%02d:%02d",
-                            hour,
-                            minute
-                        ),
+formatAlarmTime(hour, minute, is24Hour),
                         fontSize = 25.sp,
                         fontWeight = FontWeight.Black,
                         fontFamily = FontFamily.Monospace
