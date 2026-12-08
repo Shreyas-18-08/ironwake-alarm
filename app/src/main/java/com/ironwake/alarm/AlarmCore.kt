@@ -204,7 +204,32 @@ object AlarmStorage {
     fun saveAlarms(
         context: Context,
         list: List<AlarmItem>
-    ) {
+    ) 
+    
+    fun createUniqueId(context: Context): Int {
+        val usedIds = loadAlarms(context)
+            .map { it.id }
+            .toHashSet()
+
+        var candidate =
+            (usedIds.maxOrNull()?.toLong() ?: 1000L) + 1L
+
+        if (candidate > Int.MAX_VALUE || candidate <= 0L) {
+            candidate = 1L
+        }
+
+        while (candidate.toInt() in usedIds) {
+            candidate++
+
+            if (candidate > Int.MAX_VALUE) {
+                candidate = 1L
+            }
+        }
+
+        return candidate.toInt()
+    }
+
+    {
 
         val array = JSONArray()
 
