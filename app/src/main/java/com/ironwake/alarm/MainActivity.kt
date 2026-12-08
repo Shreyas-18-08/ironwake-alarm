@@ -1,446 +1,2319 @@
+
 package com.ironwake.alarm
 
 import android.Manifest
 import android.app.AlarmManager
-import android.app.NotificationManager
 import android.app.TimePickerDialog
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
+
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
+
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+
+import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+// ================================================================
+// IRONWAKE THEME
+// ================================================================
+
+private val IW_BACKGROUND = Color(0xFF020617)
+private val IW_CARD = Color(0xFF0F172A)
+private val IW_BORDER = Color(0xFF334155)
+private val IW_RED = Color(0xFFF43F5E)
+private val IW_GREEN = Color(0xFF10B981)
+private val IW_BLUE = Color(0xFF38BDF8)
+private val IW_TEXT = Color(0xFFCBD5E1)
+private val IW_MUTED = Color(0xFF94A3B8)
+
+// ================================================================
+// MAIN ACTIVITY
+// ================================================================
 
 class MainActivity : ComponentActivity() {
 
-    private val notifPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {}
+    private val notificationPermissionLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Request Android 13+ notification permission for full-screen alarm alerts
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(
+                Manifest.permission.POST_NOTIFICATIONS
+            )
         }
 
-        // Ensure enabled alarms are scheduled with AlarmManager
         AlarmScheduler.scheduleAllEnabled(this)
 
         setContent {
-            IronWakeDashboard()
+            MaterialTheme {
+                IronWakeDashboard()
+            }
         }
     }
 }
 
-private fun isAccessibilityGuardEnabled(context: Context): Boolean {
+// ================================================================
+// GENERAL HELPERS
+// ================================================================
+
+private fun isAccessibilityServiceEnabled(
+    context: Context
+): Boolean {
+
     return try {
-        val enabled = Settings.Secure.getString(
+
+        val enabledServices = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
-        enabled.contains("${context.packageName}/${PowerMenuGuardService::class.java.name}") ||
-            enabled.contains("${context.packageName}/.PowerMenuGuardService")
+
+        val expected = ComponentName(
+            context,
+            PowerMenuGuardService::class.java
+        ).flattenToString()
+
+        enabledServices.split(':').any {
+            it.equals(expected, ignoreCase = true)
+        }
+
     } catch (_: Exception) {
         false
     }
 }
 
+private fun copyAudioToPrivateStorage(
+    context: Context,
+    uri: Uri,
+    alarmId: Int
+): File? {
+
+    return try {
+
+        val displayName = context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+
+            if (cursor.moveToFirst()) {
+                cursor.getString(0)
+            } else {
+                null
+            }
+
+        } ?: "custom_audio"
+
+        val extension = displayName
+            .substringAfterLast('.', "audio")
+            .lowercase()
+            .filter { it.isLetterOrDigit() }
+            .take(8)
+            .ifBlank { "audio" }
+
+        val directory = File(
+            context.filesDir,
+            "alarm_audio"
+        )
+
+        if (!directory.exists() && !directory.mkdirs()) {
+            return null
+        }
+
+        val destination = File(
+            directory,
+            "alarm_${alarmId}_${System.currentTimeMillis()}.$extension"
+        )
+
+        val input = context.contentResolver.openInputStream(uri)
+            ?: return null
+
+        input.use { source ->
+
+            destination.outputStream().use { output ->
+                source.copyTo(output)
+            }
+        }
+
+        destination.takeIf {
+            it.exists() && it.length() > 0
+        }
+
+    } catch (_: Exception) {
+        null
+    }
+}
+
+// ================================================================
+// NEXT ALARM CALCULATION
+// Uses Calendar weekday numbering:
+// Sunday = 1, Monday = 2 ... Saturday = 7
+// ================================================================
+
+private fun nextAlarmTime(
+    alarm: AlarmItem,
+    currentTime: Long
+): Long? {
+
+    val days = alarm.repeatDays
+        .filter { it in 1..7 }
+        .ifEmpty { (1..7).toList() }
+
+    for (offset in 0..7) {
+
+        val candidate = Calendar.getInstance()
+
+        candidate.timeInMillis = currentTime
+
+        candidate.add(
+            Calendar.DAY_OF_YEAR,
+            offset
+        )
+
+        candidate.set(Calendar.HOUR_OF_DAY, alarm.hour)
+        candidate.set(Calendar.MINUTE, alarm.minute)
+        candidate.set(Calendar.SECOND, 0)
+        candidate.set(Calendar.MILLISECOND, 0)
+
+        if (candidate.timeInMillis <= currentTime) {
+            continue
+        }
+
+        if (
+            alarm.oneTime ||
+            candidate.get(Calendar.DAY_OF_WEEK) in days
+        ) {
+            return candidate.timeInMillis
+        }
+    }
+
+    return null
+}
+
+private fun formatDuration(seconds: Long): String {
+
+    val safe = seconds.coerceAtLeast(0)
+
+    val hours = safe / 3600
+    val minutes = (safe % 3600) / 60
+    val secs = safe % 60
+
+    return String.format(
+        Locale.US,
+        "%02d:%02d:%02d",
+        hours,
+        minutes,
+        secs
+    )
+}
+
+private fun repeatDaysText(alarm: AlarmItem): String {
+
+    if (alarm.oneTime) return "ONE-TIME"
+
+    val labels = listOf(
+        "S", "M", "T", "W", "T", "F", "S"
+    )
+
+    val selected = alarm.repeatDays
+
+    return labels.mapIndexedNotNull { index, label ->
+        if (index + 1 in selected) label else null
+    }.joinToString(" ")
+        .ifBlank { "NO REPEAT DAYS" }
+}
+
+// ================================================================
+// DASHBOARD
+// ================================================================
+
 @Composable
 private fun IronWakeDashboard() {
-    val context = LocalContext.current
-    var alarms by remember { mutableStateOf(AlarmStorage.loadAlarms(context)) }
-    var showCreateDialog by remember { mutableStateOf(false) }
 
-    fun saveAndRefresh(updated: List<AlarmItem>) {
+    val context = LocalContext.current
+
+    var alarms by remember {
+        mutableStateOf(AlarmStorage.loadAlarms(context))
+    }
+
+    var currentTime by remember {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+
+    var editorVisible by remember {
+        mutableStateOf(false)
+    }
+
+    var editingAlarm by remember {
+        mutableStateOf<AlarmItem?>(null)
+    }
+
+    var phraseManagerVisible by remember {
+        mutableStateOf(false)
+    }
+
+    var testConfirmationVisible by remember {
+        mutableStateOf(false)
+    }
+
+    // Live clock
+    LaunchedEffect(Unit) {
+
+        while (true) {
+
+            currentTime = System.currentTimeMillis()
+
+            delay(1000L)
+        }
+    }
+
+    // Save alarms and update the Android scheduler.
+    fun saveAndSchedule(updated: List<AlarmItem>) {
+
         alarms = updated
-        AlarmStorage.saveAlarms(context, updated)
+
+        AlarmStorage.saveAlarms(
+            context,
+            updated
+        )
+
+        updated.forEach { alarm ->
+
+            if (alarm.enabled) {
+                AlarmScheduler.schedule(context, alarm)
+            } else {
+                AlarmScheduler.cancel(context, alarm.id)
+            }
+        }
+    }
+
+    val upcomingAlarm = alarms
+        .filter { it.enabled }
+        .mapNotNull { alarm ->
+
+            nextAlarmTime(alarm, currentTime)?.let {
+                alarm to it
+            }
+        }
+        .minByOrNull { it.second }
+
+    val clockFormat = remember {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    }
+
+    val dateFormat = remember {
+        SimpleDateFormat("EEEE, dd MMMM yyyy", Locale.getDefault())
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF020617))
+            .background(IW_BACKGROUND)
             .systemBarsPadding()
-            .padding(16.dp)
+            .padding(horizontal = 16.dp)
     ) {
-        // Top Header
+
+        Spacer(Modifier.height(12.dp))
+
+        // --------------------------------------------------------
+        // HEADER
+        // --------------------------------------------------------
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+
+                ShieldLogo()
+
+                Column {
+
+                    Text(
+                        "IRONWAKE",
+                        color = Color.White,
+                        fontSize = 25.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace
+                    )
+
+                    Text(
+                        "DISCIPLINE STARTS HERE",
+                        color = IW_RED,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    editingAlarm = null
+                    editorVisible = true
+                },
+                shape = RoundedCornerShape(13.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = IW_RED
+                )
+            ) {
+
+                Text(
+                    "+ NEW",
+                    fontWeight = FontWeight.Black
+                )
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        // --------------------------------------------------------
+        // LIVE CLOCK
+        // --------------------------------------------------------
+
+        Surface(
+            color = IW_CARD,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(
+                    1.dp,
+                    IW_BORDER,
+                    RoundedCornerShape(20.dp)
+                )
+        ) {
+
+            Column(
+                modifier = Modifier.padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+
+                Text(
+                    "LOCAL TIME",
+                    color = IW_MUTED,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 2.sp
+                )
+
+                Spacer(Modifier.height(4.dp))
+
+                Text(
+                    clockFormat.format(Date(currentTime)),
+                    color = Color.White,
+                    fontSize = 42.sp,
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace
+                )
+
+                Text(
+                    dateFormat.format(Date(currentTime)),
+                    color = IW_MUTED,
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // --------------------------------------------------------
+        // NEXT ALARM COUNTDOWN
+        // --------------------------------------------------------
+
+        Surface(
+            color = Color(0xFF172033),
+            shape = RoundedCornerShape(15.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+
+            Row(
+                modifier = Modifier.padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+
+                Column {
+
+                    Text(
+                        "NEXT ALARM",
+                        color = IW_MUTED,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Text(
+                        upcomingAlarm?.first?.label
+                            ?: "NO ENABLED ALARMS",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    upcomingAlarm?.let {
+
+                        Text(
+                            SimpleDateFormat(
+                                "EEE • HH:mm",
+                                Locale.getDefault()
+                            ).format(Date(it.second)),
+                            color = IW_BLUE,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                Text(
+                    upcomingAlarm?.let {
+                        formatDuration(
+                            (it.second - currentTime) / 1000L
+                        )
+                    } ?: "--:--:--",
+
+                    color = IW_GREEN,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Black,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // --------------------------------------------------------
+        // WAKE CHECK
+        // --------------------------------------------------------
+
+        OutlinedButton(
+            onClick = {
+                WakeCheckScheduler.markAwake(context)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(43.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = IW_GREEN
+            ),
+            border = androidx.compose.foundation.BorderStroke(
+                1.dp,
+                IW_GREEN
+            ),
+            shape = RoundedCornerShape(13.dp)
+        ) {
+
+            Text(
+                "✓ I'M AWAKE — CLEAR WAKE CHECK",
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // --------------------------------------------------------
+        // HARDWARE SHIELD
+        // --------------------------------------------------------
+
+        ShieldPermissionsCard(context)
+
+        Spacer(Modifier.height(12.dp))
+
+        // --------------------------------------------------------
+        // ADDITIONAL CONTROLS
+        // --------------------------------------------------------
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+
+            OutlinedButton(
+                onClick = {
+                    phraseManagerVisible = true
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+
+                Text(
+                    "⌨ PHRASES",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                        )
+                    )
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+
+                Text(
+                    "BATTERY STATUS",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // --------------------------------------------------------
+        // TEST ALARM
+        // --------------------------------------------------------
+
+        Button(
+            onClick = {
+                testConfirmationVisible = true
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color(0xFF991B1B)
+            ),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+
+            Text(
+                "TEST ALARM",
+                fontWeight = FontWeight.Black,
+                color = Color.White
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // --------------------------------------------------------
+        // ALARM LIST
+        // --------------------------------------------------------
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text(
-                    text = "IRONWAKE",
-                    color = Color.White,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace
-                )
-                Text(
-                    text = "Native Unstoppable Alarm APK",
-                    color = Color(0xFFF43F5E),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-            Button(
-                onClick = { showCreateDialog = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48)),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("+ NEW", fontWeight = FontWeight.ExtraBold, color = Color.White)
-            }
+
+            Text(
+                "YOUR ALARMS",
+                color = IW_MUTED,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.5.sp
+            )
+
+            Text(
+                "${alarms.count { it.enabled }} ACTIVE",
+                color = IW_GREEN,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
 
-        Spacer(Modifier.height(14.dp))
-
-        // Hardware Shield Setup Panel (auto-refreshes when returning from Android Settings)
-        ShieldPermissionsCard(context)
-
-        Spacer(Modifier.height(14.dp))
-
-        // Instant Trigger Test Button
-        Button(
-            onClick = {
-                val target = alarms.firstOrNull { it.enabled } ?: alarms.firstOrNull()
-                    ?: AlarmItem(999, 7, 0, "Instant Test Siren", true, listOf("typing", "shake"), 40, "normal")
-                AlarmScheduler.triggerImmediately(context, target)
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-        ) {
-            Text("🚨 TEST UNSTOPPABLE SIREN NOW", fontWeight = FontWeight.Black, color = Color.White)
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        Text(
-            text = "ARMED ALARMS",
-            color = Color(0xFF94A3B8),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
-        )
         Spacer(Modifier.height(8.dp))
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            items(alarms, key = { it.id }) { alarm ->
-                AlarmCard(
-                    alarm = alarm,
-                    onToggle = { enabled ->
-                        val updated = alarms.map { if (it.id == alarm.id) it.copy(enabled = enabled) else it }
-                        saveAndRefresh(updated)
-                        if (enabled) AlarmScheduler.schedule(context, alarm.copy(enabled = true))
-                        else AlarmScheduler.cancel(context, alarm.id)
-                    },
-                    onTest = { AlarmScheduler.triggerImmediately(context, alarm) },
-                    onDelete = {
-                        AlarmScheduler.cancel(context, alarm.id)
-                        saveAndRefresh(alarms.filterNot { it.id == alarm.id })
-                    }
+        if (alarms.isEmpty()) {
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+
+                Text(
+                    "No alarms configured.\nCreate your first alarm.",
+                    color = IW_MUTED,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
+            }
+
+        } else {
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 18.dp)
+            ) {
+
+                items(
+                    alarms,
+                    key = { it.id }
+                ) { alarm ->
+
+                    AlarmCard(
+                        alarm = alarm,
+
+                        onToggle = { enabled ->
+
+                            val updated = alarms.map {
+
+                                if (it.id == alarm.id) {
+                                    it.copy(enabled = enabled)
+                                } else {
+                                    it
+                                }
+                            }
+
+                            saveAndSchedule(updated)
+                        },
+
+                        onEdit = {
+                            editingAlarm = alarm
+                            editorVisible = true
+                        },
+
+                        onTest = {
+                            AlarmScheduler.triggerImmediately(
+                                context,
+                                alarm
+                            )
+                        },
+
+                        onDelete = {
+
+                            AlarmScheduler.cancel(
+                                context,
+                                alarm.id
+                            )
+
+                            saveAndSchedule(
+                                alarms.filterNot {
+                                    it.id == alarm.id
+                                }
+                            )
+                        }
+                    )
+                }
             }
         }
     }
 
-    if (showCreateDialog) {
-        CreateAlarmDialog(
-            context = context,
-            onDismiss = { showCreateDialog = false },
-            onSave = { newAlarm ->
-                val updated = alarms + newAlarm
-                saveAndRefresh(updated)
-                AlarmScheduler.schedule(context, newAlarm)
-                showCreateDialog = false
+    // ------------------------------------------------------------
+    // ALARM EDITOR
+    // ------------------------------------------------------------
+
+    if (editorVisible) {
+
+        AlarmEditorDialog(
+            alarm = editingAlarm,
+
+            onDismiss = {
+                editorVisible = false
+                editingAlarm = null
+            },
+
+            onSave = { savedAlarm ->
+
+                val existing = alarms.any {
+                    it.id == savedAlarm.id
+                }
+
+                val updated = if (existing) {
+
+                    alarms.map {
+                        if (it.id == savedAlarm.id) {
+                            savedAlarm
+                        } else {
+                            it
+                        }
+                    }
+
+                } else {
+
+                    alarms + savedAlarm
+                }
+
+                saveAndSchedule(updated)
+
+                editorVisible = false
+                editingAlarm = null
+            }
+        )
+    }
+
+    // ------------------------------------------------------------
+    // PHRASE MANAGER
+    // ------------------------------------------------------------
+
+    if (phraseManagerVisible) {
+
+        TypingPhraseManagerDialog(
+            onDismiss = {
+                phraseManagerVisible = false
+            }
+        )
+    }
+
+    // ------------------------------------------------------------
+    // TEST CONFIRMATION
+    // ------------------------------------------------------------
+
+    if (testConfirmationVisible) {
+
+        AlertDialog(
+            onDismissRequest = {
+                testConfirmationVisible = false
+            },
+
+            title = {
+                Text("Test IRONWAKE?")
+            },
+
+            text = {
+                Text(
+                    "The test starts the alarm sound at the current " +
+                        "system alarm volume. Make sure the volume is comfortable."
+                )
+            },
+
+            confirmButton = {
+
+                TextButton(
+                    onClick = {
+
+                        testConfirmationVisible = false
+
+                        val target = alarms.firstOrNull {
+                            it.enabled
+                        }
+
+                        if (target != null) {
+
+                            AlarmScheduler.triggerImmediately(
+                                context,
+                                target
+                            )
+                        }
+                    }
+                ) {
+                    Text(
+                        "START TEST",
+                        color = IW_RED
+                    )
+                }
+            },
+
+            dismissButton = {
+
+                TextButton(
+                    onClick = {
+                        testConfirmationVisible = false
+                    }
+                ) {
+                    Text("CANCEL")
+                }
             }
         )
     }
 }
 
+// ================================================================
+// CUSTOM ADAPTIVE SHIELD LOGO
+// ================================================================
+
 @Composable
-private fun ShieldPermissionsCard(context: Context) {
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+private fun ShieldLogo() {
 
-    var dndGranted by remember { mutableStateOf(nm.isNotificationPolicyAccessGranted) }
-    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var exactGranted by remember {
-        mutableStateOf(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true)
+    Canvas(
+        modifier = Modifier.size(36.dp)
+    ) {
+
+        val shield = Path().apply {
+
+            moveTo(size.width * 0.5f, size.height * 0.03f)
+
+            lineTo(size.width * 0.93f, size.height * 0.19f)
+
+            lineTo(size.width * 0.87f, size.height * 0.63f)
+
+            quadraticTo(
+                size.width * 0.80f,
+                size.height * 0.83f,
+                size.width * 0.5f,
+                size.height * 0.98f
+            )
+
+            quadraticTo(
+                size.width * 0.20f,
+                size.height * 0.83f,
+                size.width * 0.13f,
+                size.height * 0.63f
+            )
+
+            lineTo(size.width * 0.07f, size.height * 0.19f)
+
+            close()
+        }
+
+        drawPath(
+            path = shield,
+            color = IW_RED
+        )
     }
-    var guardGranted by remember { mutableStateOf(isAccessibilityGuardEnabled(context)) }
+}
 
-    // Re-check every permission automatically whenever user returns from Settings
+// ================================================================
+// HARDWARE SHIELD PERMISSIONS CARD
+// ================================================================
+
+@Composable
+private fun ShieldPermissionsCard(
+    context: Context
+) {
+
+    val alarmManager = context.getSystemService(
+        Context.ALARM_SERVICE
+    ) as AlarmManager
+
+    val powerManager = context.getSystemService(
+        Context.POWER_SERVICE
+    ) as PowerManager
+
+    var exactGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                alarmManager.canScheduleExactAlarms()
+        )
+    }
+
+    var notificationGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                context.checkSelfPermission(
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    var batteryOptimized by remember {
+        mutableStateOf(
+            !powerManager.isIgnoringBatteryOptimizations(
+                context.packageName
+            )
+        )
+    }
+
+    var accessibilityGranted by remember {
+        mutableStateOf(
+            isAccessibilityServiceEnabled(context)
+        )
+    }
+
+    var shieldEnabled by remember {
+        mutableStateOf(
+            HardwareShieldPreferences.isEnabled(context)
+        )
+    }
+
+    // Refresh permission status whenever dashboard resumes.
     DisposableEffect(context) {
+
         val activity = context as? ComponentActivity
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                dndGranted = nm.isNotificationPolicyAccessGranted
-                overlayGranted = Settings.canDrawOverlays(context)
-                exactGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) am.canScheduleExactAlarms() else true
-                guardGranted = isAccessibilityGuardEnabled(context)
+
+        val observer = androidx.lifecycle.LifecycleEventObserver {
+                _, event ->
+
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+
+                exactGranted =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                        alarmManager.canScheduleExactAlarms()
+
+                notificationGranted =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        context.checkSelfPermission(
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+
+                batteryOptimized =
+                    !powerManager.isIgnoringBatteryOptimizations(
+                        context.packageName
+                    )
+
+                accessibilityGranted =
+                    isAccessibilityServiceEnabled(context)
+
+                shieldEnabled =
+                    HardwareShieldPreferences.isEnabled(context)
             }
         }
+
         activity?.lifecycle?.addObserver(observer)
+
         onDispose {
             activity?.lifecycle?.removeObserver(observer)
         }
     }
 
     Surface(
-        color = Color(0xFF0F172A),
+        color = IW_CARD,
         shape = RoundedCornerShape(18.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(18.dp))
+            .border(
+                1.dp,
+                IW_BORDER,
+                RoundedCornerShape(18.dp)
+            )
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+
+        Column(
+            modifier = Modifier.padding(13.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+
             Text(
-                "🛡️ HARDWARE SHIELD PERMISSIONS (TAP TO ENABLE)",
-                color = Color(0xFF94A3B8),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
+                "HARDWARE SHIELD",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 1.sp
             )
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ShieldButton(
-                    text = if (dndGranted) "DND: ON ✓" else "Enable DND Bypass",
-                    active = dndGranted,
+            Text(
+                "Alarm reliability and device permissions",
+                color = IW_MUTED,
+                fontSize = 10.sp
+            )
+
+            HorizontalDivider(
+                color = IW_BORDER
+            )
+
+            // Accessibility service switch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+
+                Column(
                     modifier = Modifier.weight(1f)
                 ) {
-                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+
+                    Text(
+                        "Optional Accessibility Monitor",
+                        color = IW_TEXT,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Text(
+                        when {
+                            !accessibilityGranted ->
+                                "Android permission not enabled"
+                            shieldEnabled ->
+                                "Monitoring preference ON"
+                            else ->
+                                "Monitoring preference OFF"
+                        },
+                        color = if (
+                            accessibilityGranted && shieldEnabled
+                        ) IW_GREEN else IW_MUTED,
+                        fontSize = 10.sp
+                    )
                 }
-                ShieldButton(
-                    text = if (overlayGranted) "Overlay: ON ✓" else "Enable Lock Overlay",
-                    active = overlayGranted,
-                    modifier = Modifier.weight(1f)
+
+                Switch(
+                    checked = shieldEnabled,
+
+                    onCheckedChange = { enabled ->
+
+                        HardwareShieldPreferences.setEnabled(
+                            context,
+                            enabled
+                        )
+
+                        shieldEnabled = enabled
+
+                        if (
+                            enabled &&
+                            !accessibilityGranted
+                        ) {
+
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_ACCESSIBILITY_SETTINGS
+                                )
+                            )
+                        }
+                    }
+                )
+            }
+
+            if (!accessibilityGranted) {
+
+                OutlinedButton(
+                    onClick = {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_ACCESSIBILITY_SETTINGS
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    context.startActivity(
-                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+
+                    Text(
+                        "OPEN ACCESSIBILITY SETTINGS",
+                        fontSize = 10.sp
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ShieldButton(
-                    text = if (exactGranted) "Exact: ON ✓" else "Allow Exact Alarm",
-                    active = exactGranted,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        context.startActivity(
-                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}"))
+            HorizontalDivider(
+                color = IW_BORDER
+            )
+
+            PermissionStatusRow(
+                title = "Exact Alarms",
+                active = exactGranted,
+                buttonText = if (exactGranted) "GRANTED" else "ENABLE"
+            ) {
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                            Uri.parse("package:${context.packageName}")
                         )
-                    }
-                }
-                ShieldButton(
-                    text = if (guardGranted) "Power Guard: ON ✓" else "Power-Off Guard",
-                    active = guardGranted,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    )
                 }
             }
+
+            PermissionStatusRow(
+                title = "Notifications",
+                active = notificationGranted,
+                buttonText = if (notificationGranted) "GRANTED" else "ENABLE"
+            ) {
+
+                context.startActivity(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(
+                            Settings.EXTRA_APP_PACKAGE,
+                            context.packageName
+                        )
+                    }
+                )
+            }
+
+            PermissionStatusRow(
+                title = "Battery Optimisation",
+                active = batteryOptimized,
+                buttonText = if (batteryOptimized) "OPTIMISED" else "EXEMPT"
+            ) {
+
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                    )
+                )
+            }
+
+            Text(
+                "Battery exemption is optional. Android may still apply " +
+                    "device-specific background restrictions.",
+                color = IW_MUTED,
+                fontSize = 9.sp
+            )
         }
     }
 }
 
+// ================================================================
+// PERMISSION STATUS ROW
+// ================================================================
+
 @Composable
-private fun ShieldButton(text: String, active: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (active) Color(0xFF065F46) else Color(0xFF1E293B),
-            contentColor = if (active) Color(0xFF6EE7B7) else Color(0xFFFBBF24)
-        ),
-        shape = RoundedCornerShape(10.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-        modifier = modifier.height(38.dp)
+private fun PermissionStatusRow(
+    title: String,
+    active: Boolean,
+    buttonText: String,
+    onClick: () -> Unit
+) {
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(
+                        if (active) IW_GREEN else IW_RED,
+                        CircleShape
+                    )
+            )
+
+            Text(
+                title,
+                color = IW_TEXT,
+                fontSize = 11.sp
+            )
+        }
+
+        TextButton(
+            onClick = onClick,
+            contentPadding = PaddingValues(horizontal = 5.dp)
+        ) {
+
+            Text(
+                buttonText,
+                color = if (active) IW_GREEN else Color(0xFFFBBF24),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
+
+// ================================================================
+// ALARM CARD
+// ================================================================
 
 @Composable
 private fun AlarmCard(
     alarm: AlarmItem,
     onToggle: (Boolean) -> Unit,
+    onEdit: () -> Unit,
     onTest: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val timeText = "%02d:%02d".format(alarm.hour, alarm.minute)
 
     Surface(
-        color = Color(0xFF0F172A),
-        shape = RoundedCornerShape(18.dp),
+        color = IW_CARD,
+        shape = RoundedCornerShape(17.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, if (alarm.enabled) Color(0xFF334155) else Color(0xFF1E293B), RoundedCornerShape(18.dp))
+            .border(
+                1.dp,
+                if (alarm.enabled) IW_BORDER else Color(0xFF1E293B),
+                RoundedCornerShape(17.dp)
+            )
     ) {
-        Column(Modifier.padding(16.dp)) {
+
+        Column(
+            modifier = Modifier.padding(15.dp)
+        ) {
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+
+                Column(
+                    modifier = Modifier.weight(1f)
+                ) {
+
                     Text(
-                        text = timeText,
-                        color = if (alarm.enabled) Color.White else Color(0xFF64748B),
+                        String.format(
+                            Locale.US,
+                            "%02d:%02d",
+                            alarm.hour,
+                            alarm.minute
+                        ),
+                        color = if (alarm.enabled) Color.White else IW_MUTED,
                         fontSize = 32.sp,
                         fontWeight = FontWeight.Black,
                         fontFamily = FontFamily.Monospace
                     )
-                    Text(alarm.label, color = Color(0xFFCBD5E1), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+
+                    Text(
+                        alarm.label,
+                        color = IW_TEXT,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
+
                 Switch(
                     checked = alarm.enabled,
-                    onCheckedChange = onToggle,
-                    colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFFE11D48))
+                    onCheckedChange = onToggle
                 )
             }
+
             Spacer(Modifier.height(8.dp))
+
             Text(
-                text = "Missions: ${alarm.missions.joinToString(", ").uppercase()} • ${alarm.difficulty.uppercase()} • ${alarm.timeoutSec}s limit",
-                color = Color(0xFF94A3B8),
-                fontSize = 11.sp,
+                repeatDaysText(alarm),
+                color = IW_BLUE,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace
             )
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = onTest) {
-                    Text("▶ TRIGGER NOW", color = Color(0xFFFB7185), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+
+            Spacer(Modifier.height(5.dp))
+
+            Text(
+                "MISSIONS: ${alarm.missions.joinToString(", ").uppercase()}",
+                color = IW_MUTED,
+                fontSize = 10.sp
+            )
+
+            Text(
+                "DIFFICULTY: ${alarm.difficulty.uppercase()} • " +
+                    "MISSION TIMER: ${alarm.timeoutSec}s",
+                color = IW_MUTED,
+                fontSize = 10.sp
+            )
+
+            Text(
+                "AUDIO: ${
+                    alarm.audioFilePath?.let {
+                        File(it).name
+                    } ?: "BUILT-IN SIREN"
+                }",
+                color = IW_MUTED,
+                fontSize = 10.sp,
+                maxLines = 1
+            )
+
+            if (alarm.speakLabel) {
+
+                Text(
+                    "SPOKEN LABEL: ON",
+                    color = IW_GREEN,
+                    fontSize = 10.sp
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+
+                TextButton(onClick = onEdit) {
+                    Text(
+                        "EDIT",
+                        color = IW_BLUE,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
+
+                TextButton(onClick = onTest) {
+                    Text(
+                        "TEST",
+                        color = IW_GREEN,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
                 TextButton(onClick = onDelete) {
-                    Text("DELETE", color = Color(0xFF64748B), fontSize = 12.sp)
+                    Text(
+                        "DELETE",
+                        color = IW_RED,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
     }
 }
 
+// ================================================================
+// CREATE / EDIT ALARM DIALOG
+// ================================================================
+
 @Composable
-private fun CreateAlarmDialog(
-    context: Context,
+private fun AlarmEditorDialog(
+    alarm: AlarmItem?,
     onDismiss: () -> Unit,
     onSave: (AlarmItem) -> Unit
 ) {
-    val now = Calendar.getInstance()
-    var hour by remember { mutableIntStateOf(now.get(Calendar.HOUR_OF_DAY)) }
-    var minute by remember { mutableIntStateOf((now.get(Calendar.MINUTE) + 2) % 60) }
-    var label by remember { mutableStateOf("Wake Up — No Excuses") }
-    var useTyping by remember { mutableStateOf(true) }
-    var useShake by remember { mutableStateOf(true) }
-    var useMath by remember { mutableStateOf(false) }
+
+    val context = LocalContext.current
+
+    val initialAlarm = remember(alarm?.id) {
+
+        alarm ?: run {
+
+            val now = Calendar.getInstance()
+
+            AlarmItem(
+                id = (
+                    System.currentTimeMillis() % Int.MAX_VALUE
+                ).toInt(),
+                hour = now.get(Calendar.HOUR_OF_DAY),
+                minute = (now.get(Calendar.MINUTE) + 2) % 60,
+                label = "Wake Up",
+                enabled = true,
+                missions = listOf("typing", "shake"),
+                timeoutSec = 40,
+                difficulty = "normal",
+                oneTime = false,
+                repeatDays = (1..7).toList(),
+                audioFilePath = null,
+                speakLabel = false
+            )
+        }
+    }
+
+    var hour by remember(initialAlarm.id) {
+        mutableIntStateOf(initialAlarm.hour)
+    }
+
+    var minute by remember(initialAlarm.id) {
+        mutableIntStateOf(initialAlarm.minute)
+    }
+
+    var label by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.label)
+    }
+
+    var enabled by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.enabled)
+    }
+
+    var missions by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.missions.toSet())
+    }
+
+    var difficulty by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.difficulty)
+    }
+
+    var timeoutText by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.timeoutSec.toString())
+    }
+
+    var oneTime by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.oneTime)
+    }
+
+    var repeatDays by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.repeatDays)
+    }
+
+    var audioFilePath by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.audioFilePath)
+    }
+
+    var speakLabel by remember(initialAlarm.id) {
+        mutableStateOf(initialAlarm.speakLabel)
+    }
+
+    var audioError by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    var previewMessage by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    var previewPlayer by remember {
+        mutableStateOf<MediaPlayer?>(null)
+    }
+
+    var previewing by remember {
+        mutableStateOf(false)
+    }
+
+    // ------------------------------------------------------------
+    // AUDIO PICKER
+    // ------------------------------------------------------------
+
+    val audioPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+
+        if (uri != null) {
+
+            val file = copyAudioToPrivateStorage(
+                context,
+                uri,
+                initialAlarm.id
+            )
+
+            if (file != null) {
+
+                audioFilePath = file.absolutePath
+
+                audioError = null
+                previewMessage = "Audio imported successfully."
+
+            } else {
+
+                audioError = "Unable to import this audio file."
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // AUDIO PREVIEW
+    // ------------------------------------------------------------
+
+    fun stopPreview() {
+
+        val player = previewPlayer
+
+        previewPlayer = null
+        previewing = false
+
+        try {
+            player?.stop()
+        } catch (_: Exception) {
+        }
+
+        try {
+            player?.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun startPreview() {
+
+        val path = audioFilePath
+
+        if (path.isNullOrBlank()) {
+            previewMessage = "Select an audio file first."
+            return
+        }
+
+        val file = File(path)
+
+        if (!file.exists()) {
+            audioError = "The selected audio file is unavailable."
+            return
+        }
+
+        stopPreview()
+
+        try {
+
+            val player = MediaPlayer()
+
+            previewPlayer = player
+
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(
+                        AudioAttributes.CONTENT_TYPE_MUSIC
+                    )
+                    .build()
+            )
+
+            player.setOnPreparedListener { prepared ->
+
+                try {
+                    prepared.start()
+                    previewing = true
+                    previewMessage = "Preview playing."
+                } catch (_: Exception) {
+                    audioError = "Unable to play this audio."
+                    stopPreview()
+                }
+            }
+
+            player.setOnCompletionListener {
+
+                stopPreview()
+
+                previewMessage = "Preview finished."
+            }
+
+            player.setOnErrorListener { _, _, _ ->
+
+                audioError = "Audio preview failed."
+
+                stopPreview()
+
+                true
+            }
+
+            player.setDataSource(file.absolutePath)
+
+            player.prepareAsync()
+
+        } catch (_: Exception) {
+
+            audioError = "Audio preview failed."
+
+            stopPreview()
+        }
+    }
+
+    DisposableEffect(Unit) {
+
+        onDispose {
+            try {
+                previewPlayer?.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // EDITOR UI
+    // ------------------------------------------------------------
 
     AlertDialog(
+
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF0F172A),
-        titleContentColor = Color.White,
-        title = { Text("New Unstoppable Alarm", fontWeight = FontWeight.ExtraBold) },
+
+        containerColor = IW_CARD,
+
+        title = {
+
+            Text(
+                if (alarm == null) "CREATE ALARM" else "EDIT ALARM",
+                color = Color.White,
+                fontWeight = FontWeight.Black
+            )
+        },
+
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 570.dp)
+                    .verticalScroll(rememberScrollState()),
+
+                verticalArrangement = Arrangement.spacedBy(11.dp)
+            ) {
+
+                // Alarm enable
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+
+                    Text(
+                        "Alarm Enabled",
+                        color = IW_TEXT,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = {
+                            enabled = it
+                        }
+                    )
+                }
+
+                // Time picker
                 Button(
                     onClick = {
-                        TimePickerDialog(context, { _, h, m -> hour = h; minute = m }, hour, minute, true).show()
+
+                        TimePickerDialog(
+                            context,
+                            { _, selectedHour, selectedMinute ->
+
+                                hour = selectedHour
+                                minute = selectedMinute
+                            },
+                            hour,
+                            minute,
+                            true
+                        ).show()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                    modifier = Modifier.fillMaxWidth()
+
+                    modifier = Modifier.fillMaxWidth(),
+
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF1E293B)
+                    )
                 ) {
+
                     Text(
-                        "Time: %02d:%02d (Tap to Change)".format(hour, minute),
-                        fontSize = 18.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color.White
+                        String.format(
+                            Locale.US,
+                            "%02d:%02d",
+                            hour,
+                            minute
+                        ),
+                        fontSize = 25.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace
                     )
                 }
 
+                // Label
                 OutlinedTextField(
                     value = label,
-                    onValueChange = { label = it },
-                    label = { Text("Alarm Label") },
+                    onValueChange = {
+                        label = it
+                    },
+                    label = {
+                        Text("Alarm Label")
+                    },
                     singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    )
+                    modifier = Modifier.fillMaxWidth()
                 )
 
-                Text("Mandatory Missions:", color = Color(0xFFCBD5E1), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = useTyping, onCheckedChange = { useTyping = it })
-                    Text("⌨️ Typing Lock", color = Color.White)
+                HorizontalDivider(color = IW_BORDER)
+
+                // One-time alarm
+                Row(
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+
+                    Checkbox(
+                        checked = oneTime,
+                        onCheckedChange = {
+                            oneTime = it
+                        }
+                    )
+
+                    Text(
+                        "One-Time Alarm",
+                        color = IW_TEXT,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = useShake, onCheckedChange = { useShake = it })
-                    Text("📱 Shake Force (Accelerometer)", color = Color.White)
+
+                // Repeat days
+                if (!oneTime) {
+
+                    Text(
+                        "REPEAT DAYS",
+                        color = IW_MUTED,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    val days = listOf(
+                        "S" to Calendar.SUNDAY,
+                        "M" to Calendar.MONDAY,
+                        "T" to Calendar.TUESDAY,
+                        "W" to Calendar.WEDNESDAY,
+                        "T" to Calendar.THURSDAY,
+                        "F" to Calendar.FRIDAY,
+                        "S" to Calendar.SATURDAY
+                    )
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(
+                            rememberScrollState()
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+
+                        days.forEach { (name, day) ->
+
+                            FilterChip(
+                                selected = day in repeatDays,
+
+                                onClick = {
+
+                                    repeatDays = if (day in repeatDays) {
+                                        repeatDays - day
+                                    } else {
+                                        repeatDays + day
+                                    }.distinct()
+                                },
+
+                                label = {
+                                    Text(name)
+                                }
+                            )
+                        }
+                    }
+
+                    if (repeatDays.isEmpty()) {
+
+                        Text(
+                            "Select at least one repeat day.",
+                            color = IW_RED,
+                            fontSize = 10.sp
+                        )
+                    }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = useMath, onCheckedChange = { useMath = it })
-                    Text("🧮 Math Blitz", color = Color.White)
+
+                HorizontalDivider(color = IW_BORDER)
+
+                // Missions
+                Text(
+                    "MISSIONS",
+                    color = IW_MUTED,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                val missionOptions = listOf(
+                    "typing" to "⌨ Typing",
+                    "shake" to "📱 Motion",
+                    "math" to "🧮 Math"
+                )
+
+                Column {
+
+                    missionOptions.forEach { (id, name) ->
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+
+                            Checkbox(
+                                checked = id in missions,
+
+                                onCheckedChange = { selected ->
+
+                                    missions = if (selected) {
+
+                                        missions + id
+
+                                    } else if (missions.size > 1) {
+
+                                        missions - id
+
+                                    } else {
+
+                                        missions
+                                    }
+                                }
+                            )
+
+                            Text(
+                                name,
+                                color = IW_TEXT,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+
+                // Difficulty
+                Text(
+                    "DIFFICULTY",
+                    color = IW_MUTED,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(
+                        rememberScrollState()
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+
+                    listOf(
+                        "easy",
+                        "normal",
+                        "insane"
+                    ).forEach { option ->
+
+                        FilterChip(
+                            selected = difficulty == option,
+                            onClick = {
+                                difficulty = option
+                            },
+                            label = {
+                                Text(option.uppercase())
+                            }
+                        )
+                    }
+                }
+
+                // Non-typing mission timeout
+                OutlinedTextField(
+                    value = timeoutText,
+                    onValueChange = {
+                        timeoutText = it.filter { char ->
+                            char.isDigit()
+                        }.take(4)
+                    },
+                    label = {
+                        Text("Other mission timeout (seconds)")
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number
+                    ),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    "Typing Lock uses its own inactivity timer and " +
+                        "does not use this overall timeout.",
+                    color = IW_MUTED,
+                    fontSize = 10.sp
+                )
+
+                HorizontalDivider(color = IW_BORDER)
+
+                // Custom audio
+                Text(
+                    "CUSTOM ALARM AUDIO",
+                    color = IW_MUTED,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Text(
+                    audioFilePath?.let {
+                        File(it).name
+                    } ?: "Using built-in synthesized siren",
+                    color = IW_BLUE,
+                    fontSize = 11.sp,
+                    maxLines = 2
+                )
+
+                Button(
+                    onClick = {
+                        audioPicker.launch(arrayOf("audio/*"))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+
+                    Text("CHOOSE AUDIO FILE")
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+
+                    OutlinedButton(
+                        onClick = {
+                            startPreview()
+                        },
+                        enabled = !audioFilePath.isNullOrBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+
+                        Text(
+                            if (previewing) "PREVIEWING" else "PREVIEW",
+                            fontSize = 10.sp
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            stopPreview()
+                            audioFilePath = null
+                            audioError = null
+                            previewMessage = "Using built-in siren."
+                        },
+                        enabled = !audioFilePath.isNullOrBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+
+                        Text(
+                            "RESET",
+                            fontSize = 10.sp
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            stopPreview()
+                        },
+                        enabled = previewing,
+                        modifier = Modifier.weight(1f)
+                    ) {
+
+                        Text(
+                            "STOP",
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+
+                audioError?.let {
+
+                    Text(
+                        it,
+                        color = IW_RED,
+                        fontSize = 10.sp
+                    )
+                }
+
+                previewMessage?.let {
+
+                    Text(
+                        it,
+                        color = IW_GREEN,
+                        fontSize = 10.sp
+                    )
+                }
+
+                HorizontalDivider(color = IW_BORDER)
+
+                // Spoken alarm label
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+
+                    Column(
+                        modifier = Modifier.weight(1f)
+                    ) {
+
+                        Text(
+                            "Spoken Alarm Label",
+                            color = IW_TEXT,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Text(
+                            "Announce the alarm label before missions.",
+                            color = IW_MUTED,
+                            fontSize = 10.sp
+                        )
+                    }
+
+                    Switch(
+                        checked = speakLabel,
+                        onCheckedChange = {
+                            speakLabel = it
+                        }
+                    )
                 }
             }
         },
+
         confirmButton = {
+
             Button(
                 onClick = {
-                    val selected = buildList {
-                        if (useTyping) add("typing")
-                        if (useShake) add("shake")
-                        if (useMath) add("math")
-                    }.ifEmpty { listOf("typing") }
 
-                    onSave(
-                        AlarmItem(
-                            id = (System.currentTimeMillis() % 100000).toInt(),
-                            hour = hour,
-                            minute = minute,
-                            label = label.ifBlank { "Unstoppable Alarm" },
-                            enabled = true,
-                            missions = selected,
-                            timeoutSec = 40,
-                            difficulty = "normal"
-                        )
+                    if (
+                        label.isBlank() ||
+                        (!oneTime && repeatDays.isEmpty()) ||
+                        missions.isEmpty()
+                    ) {
+                        return@Button
+                    }
+
+                    stopPreview()
+
+                    val saved = AlarmItem(
+                        id = initialAlarm.id,
+                        hour = hour,
+                        minute = minute,
+                        label = label.trim(),
+                        enabled = enabled,
+                        missions = missionOptionsForSave(missions),
+                        timeoutSec = timeoutText
+                            .toIntOrNull()
+                            ?.coerceIn(5, 3600)
+                            ?: 40,
+                        difficulty = difficulty,
+                        oneTime = oneTime,
+                        repeatDays = repeatDays,
+                        audioFilePath = audioFilePath,
+                        speakLabel = speakLabel
                     )
+
+                    onSave(saved)
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFE11D48))
+
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = IW_RED
+                )
             ) {
-                Text("ARM ALARM", fontWeight = FontWeight.Bold, color = Color.White)
+
+                Text(
+                    "SAVE ALARM",
+                    fontWeight = FontWeight.Bold
+                )
             }
         },
+
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = Color(0xFF94A3B8)) }
+
+            TextButton(
+                onClick = {
+                    stopPreview()
+                    onDismiss()
+                }
+            ) {
+
+                Text(
+                    "CANCEL",
+                    color = IW_MUTED
+                )
+            }
+        }
+    )
+}
+
+private fun missionOptionsForSave(
+    missions: Set<String>
+): List<String> {
+
+    return listOf("typing", "shake", "math")
+        .filter { it in missions }
+        .ifEmpty { listOf("typing") }
+}
+
+// ================================================================
+// CUSTOM TYPING SENTENCE MANAGER
+// ================================================================
+
+@Composable
+private fun TypingPhraseManagerDialog(
+    onDismiss: () -> Unit
+) {
+
+    val context = LocalContext.current
+
+    var customPhrases by remember {
+        mutableStateOf(
+            TypingPhraseStorage.loadCustomPhrases(context)
+        )
+    }
+
+    var newPhrase by remember {
+        mutableStateOf("")
+    }
+
+    var error by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    AlertDialog(
+
+        onDismissRequest = onDismiss,
+
+        containerColor = IW_CARD,
+
+        title = {
+            Text(
+                "TYPING SENTENCES",
+                color = Color.White,
+                fontWeight = FontWeight.Black
+            )
+        },
+
+        text = {
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp)
+                    .verticalScroll(rememberScrollState()),
+
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+
+                Text(
+                    "Built-in default sentences are always included.",
+                    color = IW_MUTED,
+                    fontSize = 11.sp
+                )
+
+                Text(
+                    "YOUR CUSTOM PHRASES",
+                    color = IW_BLUE,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp
+                )
+
+                if (customPhrases.isEmpty()) {
+
+                    Text(
+                        "No custom phrases added yet.",
+                        color = IW_MUTED,
+                        fontSize = 11.sp
+                    )
+                }
+
+                customPhrases.forEach { phrase ->
+
+                    Surface(
+                        color = Color(0xFF1E293B),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+
+                            Text(
+                                phrase,
+                                color = IW_TEXT,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            TextButton(
+                                onClick = {
+
+                                    TypingPhraseStorage.removePhrase(
+                                        context,
+                                        phrase
+                                    )
+
+                                    customPhrases =
+                                        TypingPhraseStorage.loadCustomPhrases(
+                                            context
+                                        )
+                                }
+                            ) {
+
+                                Text(
+                                    "REMOVE",
+                                    color = IW_RED,
+                                    fontSize = 9.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = IW_BORDER)
+
+                OutlinedTextField(
+                    value = newPhrase,
+                    onValueChange = {
+                        newPhrase = it
+                        error = null
+                    },
+                    label = {
+                        Text("Add your sentence")
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                error?.let {
+
+                    Text(
+                        it,
+                        color = IW_RED,
+                        fontSize = 10.sp
+                    )
+                }
+
+                Button(
+                    onClick = {
+
+                        val added = TypingPhraseStorage.addPhrase(
+                            context,
+                            newPhrase
+                        )
+
+                        if (added) {
+
+                            customPhrases =
+                                TypingPhraseStorage.loadCustomPhrases(
+                                    context
+                                )
+
+                            newPhrase = ""
+                            error = null
+
+                        } else {
+
+                            error =
+                                "Phrase must be 3–240 characters and not a duplicate."
+                        }
+                    },
+
+                    modifier = Modifier.fillMaxWidth(),
+
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = IW_GREEN,
+                        contentColor = Color.Black
+                    )
+                ) {
+
+                    Text(
+                        "ADD SENTENCE",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        },
+
+        confirmButton = {
+
+            TextButton(
+                onClick = onDismiss
+            ) {
+
+                Text(
+                    "DONE",
+                    color = IW_GREEN
+                )
+            }
         }
     )
 }
