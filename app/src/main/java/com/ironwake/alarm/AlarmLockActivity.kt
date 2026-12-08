@@ -1,4 +1,3 @@
-
 package com.ironwake.alarm
 
 import android.content.Context
@@ -156,8 +155,8 @@ class AlarmLockActivity :
                         dismissAlarm()
                     },
 
-                    onStopAlarm = {
-                        dismissAlarm()
+                    onSnoozeAlarm = {
+                        snoozeAlarm()
                     }
                 )
             }
@@ -264,11 +263,22 @@ class AlarmLockActivity :
         startService(intent)
     }
 
-    private fun dismissAlarm() {
+    private fun snoozeAlarm() {
+        val alarm = AlarmState.activeAlarm
+        if (alarm != null) {
+            AlarmScheduler.scheduleSnooze(this, alarm)
+        }
 
+        sendServiceAction(
+            AlarmForegroundService.ACTION_SNOOZE
+        )
+
+        finish()
+    }
+
+    private fun dismissAlarm() {
         // Clear synchronously before finishing the Activity.
         AlarmState.isRinging = false
-
         AlarmState.isSirenPausedForMission = false
 
         sendServiceAction(
@@ -343,7 +353,7 @@ private fun IronWakeLockScreenUI(
 
     onMissionTimeoutReRing: () -> Unit,
     onAllMissionsSolved: () -> Unit,
-    onStopAlarm: () -> Unit
+    onSnoozeAlarm: () -> Unit
 ) {
 
     var phase by remember {
@@ -359,10 +369,6 @@ private fun IronWakeLockScreenUI(
     }
 
     var failedOnce by remember {
-        mutableStateOf(false)
-    }
-
-    var showStopConfirmation by remember {
         mutableStateOf(false)
     }
 
@@ -599,13 +605,11 @@ private fun IronWakeLockScreenUI(
                             )
 
                             TextButton(
-                                onClick = {
-                                    showStopConfirmation = true
-                                }
+                                onClick = onSnoozeAlarm
                             ) {
                                 Text(
-                                    "STOP ALARM",
-                                    color = Color(0xFFFDA4AF),
+                                    "SNOOZE · 5 MIN",
+                                    color = IRON_GREEN,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -708,73 +712,24 @@ private fun IronWakeLockScreenUI(
                 }
             }
 
-            // Stop control is also visible on the initial ringing screen.
+            // A temporary snooze is available from the ringing screen.
             if (phase == "ringing") {
 
-                TextButton(
-                    onClick = {
-                        showStopConfirmation = true
-                    }
+                OutlinedButton(
+                    onClick = onSnoozeAlarm,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = Color.White
+                    )
                 ) {
-
                     Text(
-                        "STOP ALARM",
-                        color = Color.White,
+                        "SNOOZE · 5 MIN",
                         fontWeight = FontWeight.Bold
                     )
                 }
             }
         }
 
-        // =========================================================
-        // STOP CONFIRMATION
-        // =========================================================
-
-        if (showStopConfirmation) {
-
-            AlertDialog(
-                onDismissRequest = {
-                    showStopConfirmation = false
-                },
-
-                title = {
-                    Text("Stop this alarm?")
-                },
-
-                text = {
-                    Text(
-                        "This will stop the current alarm and schedule " +
-                            "the 45-second wake-up confirmation."
-                    )
-                },
-
-                confirmButton = {
-
-                    TextButton(
-                        onClick = {
-                            showStopConfirmation = false
-                            onStopAlarm()
-                        }
-                    ) {
-                        Text(
-                            "STOP ALARM",
-                            color = IRON_RED
-                        )
-                    }
-                },
-
-                dismissButton = {
-
-                    TextButton(
-                        onClick = {
-                            showStopConfirmation = false
-                        }
-                    ) {
-                        Text("CONTINUE")
-                    }
-                }
-            )
-        }
     }
 }
 
