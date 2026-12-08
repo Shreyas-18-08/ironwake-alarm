@@ -1,74 +1,91 @@
+
 package com.ironwake.alarm
 
 import android.accessibilityservice.AccessibilityService
-import android.content.Intent
+import android.content.Context
 import android.view.accessibility.AccessibilityEvent
 
 /**
- * IRONWAKE Anti-Power-Off & Anti-Force-Stop Shield.
+ * IRONWAKE Hardware Shield preferences.
  *
- * Monitors window transitions ONLY while an IRONWAKE alarm is actively ringing.
- * If the user holds the hardware Power button to open the Android Power-Off menu,
- * or attempts to open Settings to Force-Stop / Uninstall the app, it immediately
- * dismisses the dialog and snaps AlarmLockActivity back to the foreground.
+ * The user can enable or disable optional accessibility monitoring
+ * from the dashboard without revoking Accessibility permission.
+ */
+object HardwareShieldPreferences {
+
+    private const val PREF_NAME = "ironwake_native_prefs"
+    private const val KEY_ENABLED = "hardware_shield_enabled"
+
+    fun isEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(
+            PREF_NAME,
+            Context.MODE_PRIVATE
+        ).getBoolean(KEY_ENABLED, false)
+    }
+
+    fun setEnabled(
+        context: Context,
+        enabled: Boolean
+    ) {
+        context.getSharedPreferences(
+            PREF_NAME,
+            Context.MODE_PRIVATE
+        ).edit()
+            .putBoolean(KEY_ENABLED, enabled)
+            .apply()
+    }
+}
+
+/**
+ * Optional accessibility observer.
+ *
+ * Keyboard packages are explicitly allow-listed.
+ * Android system navigation and emergency controls are never blocked.
  */
 class PowerMenuGuardService : AccessibilityService() {
 
-    private val blockedKeywords = listOf(
-        "globalactions",
-        "powermenu",
-        "shutdown",
-        "poweroff",
-        "restart",
-        "reboot",
-        "installedappdetails",
-        "applicationdetails",
-        "packageinstaller"
+    private val keyboardPackages = setOf(
+        "com.google.android.inputmethod.latin",
+        "com.samsung.android.honeyboard",
+        "com.touchtype.swiftkey",
+        "com.microsoft.swiftkey"
     )
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Stay completely dormant when no alarm is ringing
-        if (!AlarmState.isRinging || event == null) return
 
-        val pkg = event.packageName?.toString()?.lowercase() ?: ""
-        val cls = event.className?.toString()?.lowercase() ?: ""
-        val textJoined = event.text?.joinToString(" ")?.lowercase() ?: ""
+        if (event == null) return
 
-        // Allow our own lock screen freely
-        if (pkg == packageName) return
-
-        val isSystemPowerDialog = (pkg == "android" || pkg.contains("systemui")) &&
-            (blockedKeywords.any { cls.contains(it) || textJoined.contains(it) })
-
-        val isSettingsTamper = pkg.contains("settings") &&
-            (cls.contains("app") || textJoined.contains("ironwake") || textJoined.contains("force stop"))
-
-        val isLeavingLockScreen = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            (pkg.contains("launcher") || pkg.contains("trebuchet") || pkg.contains("nexuslauncher"))
-
-        if (isSystemPowerDialog || isSettingsTamper || isLeavingLockScreen) {
-            // 1. Collapse the Power-Off menu or Settings page
-            performGlobalAction(GLOBAL_ACTION_BACK)
-
-            // 2. Escalate the alarm siren volume/intensity
-            val resumeIntent = Intent(this, AlarmForegroundService::class.java).apply {
-                action = AlarmForegroundService.ACTION_RESUME_ESCALATED
-            }
-            startService(resumeIntent)
-
-            // 3. Snap the Mission Lock screen straight back over everything
-            val lockIntent = Intent(this, AlarmLockActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                )
-            }
-            startActivity(lockIntent)
+        // Respect the dashboard ON/OFF preference.
+        if (!HardwareShieldPreferences.isEnabled(this)) {
+            return
         }
+
+        val packageName = event.packageName
+            ?.toString()
+            ?.lowercase()
+            ?: return
+
+        // Never interfere with soft keyboards.
+        if (isKeyboardPackage(packageName)) {
+            return
+        }
+
+        // Deliberately do not intercept system navigation,
+        // shutdown dialogs, Settings, or force-stop controls.
+    }
+
+    private fun isKeyboardPackage(packageName: String): Boolean {
+
+        if (packageName in keyboardPackages) {
+            return true
+        }
+
+        return packageName.contains("inputmethod") ||
+            packageName.contains("keyboard") ||
+            packageName.contains("ime")
     }
 
     override fun onInterrupt() {
-        // Required override
+        // Required AccessibilityService override.
     }
 }
