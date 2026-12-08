@@ -204,39 +204,11 @@ object AlarmStorage {
     fun saveAlarms(
         context: Context,
         list: List<AlarmItem>
-    ) 
-    
-    fun createUniqueId(context: Context): Int {
-        val usedIds = loadAlarms(context)
-            .map { it.id }
-            .toHashSet()
-
-        var candidate =
-            (usedIds.maxOrNull()?.toLong() ?: 1000L) + 1L
-
-        if (candidate > Int.MAX_VALUE || candidate <= 0L) {
-            candidate = 1L
-        }
-
-        while (candidate.toInt() in usedIds) {
-            candidate++
-
-            if (candidate > Int.MAX_VALUE) {
-                candidate = 1L
-            }
-        }
-
-        return candidate.toInt()
-    }
-
-    {
-
+    ) {
         val array = JSONArray()
 
         list.forEach { alarm ->
-
             val obj = JSONObject().apply {
-
                 put("id", alarm.id)
                 put("hour", alarm.hour)
                 put("minute", alarm.minute)
@@ -244,14 +216,12 @@ object AlarmStorage {
                 put("enabled", alarm.enabled)
                 put("timeoutSec", alarm.timeoutSec)
                 put("difficulty", alarm.difficulty)
-
                 put("missions", JSONArray(alarm.missions))
                 put("oneTime", alarm.oneTime)
                 put("repeatDays", JSONArray(alarm.repeatDays))
                 put("audioFilePath", alarm.audioFilePath ?: "")
                 put("speakLabel", alarm.speakLabel)
             }
-
             array.put(obj)
         }
 
@@ -261,6 +231,27 @@ object AlarmStorage {
         ).edit()
             .putString(KEY_ALARMS, array.toString())
             .apply()
+    }
+
+    fun createUniqueId(context: Context): Int {
+        val usedIds = loadAlarms(context)
+            .map { it.id }
+            .toHashSet()
+
+        var candidate = (usedIds.maxOrNull()?.toLong() ?: 1000L) + 1L
+
+        if (candidate > Int.MAX_VALUE || candidate <= 0L) {
+            candidate = 1L
+        }
+
+        while (candidate.toInt() in usedIds) {
+            candidate++
+            if (candidate > Int.MAX_VALUE) {
+                candidate = 1L
+            }
+        }
+
+        return candidate.toInt()
     }
 }
 
