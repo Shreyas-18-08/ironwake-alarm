@@ -42,10 +42,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Request Android 13+ notification permission for full-screen alarm alerts
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        // Ensure enabled alarms are scheduled with AlarmManager
         AlarmScheduler.scheduleAllEnabled(this)
 
         setContent {
@@ -85,6 +87,7 @@ private fun IronWakeDashboard() {
             .systemBarsPadding()
             .padding(16.dp)
     ) {
+        // Top Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -116,10 +119,12 @@ private fun IronWakeDashboard() {
 
         Spacer(Modifier.height(14.dp))
 
+        // Hardware Shield Setup Panel (auto-refreshes when returning from Android Settings)
         ShieldPermissionsCard(context)
 
         Spacer(Modifier.height(14.dp))
 
+        // Instant Trigger Test Button
         Button(
             onClick = {
                 val target = alarms.firstOrNull { it.enabled } ?: alarms.firstOrNull()
@@ -195,6 +200,7 @@ private fun ShieldPermissionsCard(context: Context) {
     }
     var guardGranted by remember { mutableStateOf(isAccessibilityGuardEnabled(context)) }
 
+    // Re-check every permission automatically whenever user returns from Settings
     DisposableEffect(context) {
         val activity = context as? ComponentActivity
         val observer = LifecycleEventObserver { _, event ->
@@ -438,60 +444,3 @@ private fun CreateAlarmDialog(
         }
     )
 }
-
-
-File 12 of 12 (Upload This One LAST!)
-
-Exact GitHub Path: .github/workflows/build-apk.yml
-
-name: Build IRONWAKE Android APK
-
-on:
-  # Automatically compile a fresh APK whenever you push changes
-  push:
-    branches: [ "main", "master" ]
-  # Allow manually clicking "Run workflow" inside GitHub's Actions tab
-  workflow_dispatch:
-
-jobs:
-  build-apk:
-    name: Compile Debug APK
-    runs-on: ubuntu-latest
-
-    steps:
-      # 1. Fetch repository files
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # 2. Setup Java 17 (Required by Android Gradle Plugin 8.7+)
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      # 3. Install Gradle 8.10.2 directly (No gradlew wrapper binary needed in repo)
-      - name: Setup Gradle 8.10.2
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
-
-      # 4. Ensure Android SDK licenses are accepted for auto-downloading API 35
-      - name: Accept Android SDK Licenses
-        run: |
-          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-          fi
-
-      # 5. Compile the installable APK
-      - name: Build IRONWAKE Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
-
-      # 6. Upload the compiled APK so you can download it straight to your phone
-      - name: Upload IRONWAKE APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: IRONWAKE-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
