@@ -1,1348 +1,1720 @@
 package com.ironwake.alarm
 
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.os.Build
-import android.os.Bundle
-import android.view.WindowManager
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import androidx.core.app.NotificationCompat
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Calendar
 import java.util.Locale
-import kotlin.math.sqrt
-import kotlin.random.Random
-
-private val IRON_GREEN = Color(0xFF10B981)
-private val IRON_RED = Color(0xFFF43F5E)
-private val IRON_BLUE = Color(0xFF38BDF8)
-private val IRON_BG = Color(0xFF020617)
-private val IRON_CARD = Color(0xFF0F172A)
+import kotlin.concurrent.thread
+import kotlin.math.PI
+import kotlin.math.sin
 
 // ================================================================
-// MAIN ACTIVITY
+// DATA MODEL
 // ================================================================
 
-class AlarmLockActivity :
-    ComponentActivity(),
-    SensorEventListener {
+data class AlarmItem(
+    val id: Int,
+    val hour: Int,
+    val minute: Int,
+    val label: String,
+    val enabled: Boolean = true,
+    val missions: List<String> = listOf("typing", "shake"),
+    val timeoutSec: Int = 40,
+    val difficulty: String = "normal",
 
-    private var sensorManager: SensorManager? = null
-    private var accelerometer: Sensor? = null
+    // v2.0 fields
+    val oneTime: Boolean = false,
+    val repeatDays: List<Int> = (1..7).toList(),
+    val audioFilePath: String? = null,
+    val speakLabel: Boolean = false
+)
 
-    private var shakeCountState = mutableIntStateOf(0)
-    private var gForceState = mutableFloatStateOf(1.0f)
+// ================================================================
+// GLOBAL ALARM STATE
+// ================================================================
 
-    private var lastShakeTs = 0L
-    private var isShakeMissionActive = false
+object AlarmState {
+    @Volatile var isRinging: Boolean = false
+    @Volatile var isSirenPausedForMission: Boolean = false
+    @Volatile var intensityLevel: Int = 1
+    @Volatile var activeAlarm: AlarmItem? = null
+}
 
-    private var previousX: Float? = null
-    private var previousY: Float? = null
-    private var previousZ: Float? = null
+// ================================================================
+// ALARM STORAGE
+// Backwards-compatible JSON loading for v1.0
+// ================================================================
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+object AlarmStorage {
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+    private const val PREF_NAME = "ironwake_native_prefs"
+    private const val KEY_ALARMS = "alarms_json"
+
+    fun loadAlarms(context: Context): List<AlarmItem> {
+
+        val prefs = context.getSharedPreferences(
+            PREF_NAME,
+            Context.MODE_PRIVATE
+        )
+
+        val raw = prefs.getString(KEY_ALARMS, null)
+
+        if (raw.isNullOrBlank()) {
+
+            val defaults = listOf(
+                AlarmItem(
+                    1001,
+                    6,
+                    30,
+                    "Morning Grind",
+                    true,
+                    listOf("typing", "shake"),
+                    40,
+                    "normal"
+                ),
+                AlarmItem(
+                    1002,
+                    7,
+                    15,
+                    "Nuclear Failsafe",
+                    true,
+                    listOf("math", "shake"),
+                    35,
+                    "insane"
+                )
             )
+
+            saveAlarms(context, defaults)
+            return defaults
         }
 
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        )
+        return try {
 
-        sensorManager = getSystemService(
-            Context.SENSOR_SERVICE
-        ) as SensorManager
+            val array = JSONArray(raw)
 
-        accelerometer = sensorManager?.getDefaultSensor(
-            Sensor.TYPE_ACCELEROMETER
-        )
+            (0 until array.length()).mapNotNull { index ->
 
-        val alarm = AlarmState.activeAlarm ?: AlarmItem(
-            id = 1001,
-            hour = 7,
-            minute = 0,
-            label = "IRONWAKE",
-            missions = listOf("typing", "shake"),
-            difficulty = "normal"
-        )
+                val obj = array.optJSONObject(index)
+                    ?: return@mapNotNull null
 
-        setContent {
+                val id = obj.optInt("id", -1)
 
-            MaterialTheme {
+                if (id < 0) return@mapNotNull null
 
-                IronWakeLockScreenUI(
-                    alarm = alarm,
+                // Missions
+                val missionArray = obj.optJSONArray("missions")
+                val missions = mutableListOf<String>()
 
-                    shakeCount = shakeCountState.intValue,
-                    gForce = gForceState.floatValue,
+                if (missionArray != null) {
+                    for (i in 0 until missionArray.length()) {
+                        missionArray.optString(i)
+                            .takeIf { it.isNotBlank() }
+                            ?.let { missions.add(it) }
+                    }
+                }
 
-                    onShakeActiveChanged = { active ->
+                if (missions.isEmpty()) {
+                    missions.add("typing")
+                }
 
-                        isShakeMissionActive = active
+                // Repeat days
+                val daysArray = obj.optJSONArray("repeatDays")
 
-                        if (active) {
-                            shakeCountState.intValue = 0
-                            previousX = null
-                            previousY = null
-                            previousZ = null
+                val repeatDays = if (daysArray == null) {
+                    // v1.0 alarms behaved as daily alarms.
+                    (1..7).toList()
+                } else {
+                    (0 until daysArray.length())
+                        .map { daysArray.optInt(it) }
+                        .filter { it in 1..7 }
+                        .distinct()
+                }
+
+                val oneTime = obj.optBoolean("oneTime", false)
+
+                AlarmItem(
+                    id = id,
+                    hour = obj.optInt("hour", 7).coerceIn(0, 23),
+                    minute = obj.optInt("minute", 0).coerceIn(0, 59),
+                    label = obj.optString(
+                        "label",
+                        "Unstoppable Alarm"
+                    ),
+                    enabled = obj.optBoolean("enabled", true),
+                    missions = missions,
+                    timeoutSec = obj.optInt(
+                        "timeoutSec",
+                        40
+                    ).coerceIn(5, 3600),
+                    difficulty = obj.optString(
+                        "difficulty",
+                        "normal"
+                    ).lowercase().let {
+                        if (it in listOf("easy", "normal", "insane")) {
+                            it
+                        } else {
+                            "normal"
                         }
                     },
-
-                    onManualShakeTap = {
-                        shakeCountState.intValue++
-                    },
-
-                    onStartMissions = {
-                        sendServiceAction(
-                            AlarmForegroundService.ACTION_PAUSE_FOR_MISSION
-                        )
-                    },
-
-                    onTypingInactivity = {
-                        sendServiceAction(
-                            AlarmForegroundService.ACTION_RESUME_ESCALATED
-                        )
-                    },
-
-                    onTypingResumed = {
-                        sendServiceAction(
-                            AlarmForegroundService.ACTION_PAUSE_FOR_MISSION
-                        )
-                    },
-
-                    onMissionTimeoutReRing = {
-                        sendServiceAction(
-                            AlarmForegroundService.ACTION_RESUME_ESCALATED
-                        )
-                    },
-
-                    onAllMissionsSolved = {
-                        dismissAlarm()
-                    },
-
-                    onSnoozeAlarm = {
-                        snoozeAlarm()
-                    }
+                    oneTime = oneTime,
+                    repeatDays = repeatDays,
+                    audioFilePath = obj.optString(
+                        "audioFilePath",
+                        ""
+                    ).takeIf { it.isNotBlank() && it != "null" },
+                    speakLabel = obj.optBoolean(
+                        "speakLabel",
+                        false
+                    )
                 )
             }
+
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
-    // ============================================================
-    // SENSOR
-    // ============================================================
+    fun saveAlarms(
+        context: Context,
+        list: List<AlarmItem>
+    ) {
+        val array = JSONArray()
 
-    override fun onResume() {
-        super.onResume()
+        list.forEach { alarm ->
+            val obj = JSONObject().apply {
+                put("id", alarm.id)
+                put("hour", alarm.hour)
+                put("minute", alarm.minute)
+                put("label", alarm.label)
+                put("enabled", alarm.enabled)
+                put("timeoutSec", alarm.timeoutSec)
+                put("difficulty", alarm.difficulty)
+                put("missions", JSONArray(alarm.missions))
+                put("oneTime", alarm.oneTime)
+                put("repeatDays", JSONArray(alarm.repeatDays))
+                put("audioFilePath", alarm.audioFilePath ?: "")
+                put("speakLabel", alarm.speakLabel)
+            }
+            array.put(obj)
+        }
 
-        accelerometer?.let {
-            sensorManager?.registerListener(
-                this,
-                it,
-                SensorManager.SENSOR_DELAY_GAME
-            )
+        context.getSharedPreferences(
+            PREF_NAME,
+            Context.MODE_PRIVATE
+        ).edit()
+            .putString(KEY_ALARMS, array.toString())
+            .apply()
+    }
+
+    fun createUniqueId(context: Context): Int {
+        val usedIds = loadAlarms(context)
+            .map { it.id }
+            .toHashSet()
+
+        var candidate = (usedIds.maxOrNull()?.toLong() ?: 1000L) + 1L
+
+        if (candidate > Int.MAX_VALUE || candidate <= 0L) {
+            candidate = 1L
+        }
+
+        while (candidate.toInt() in usedIds) {
+            candidate++
+            if (candidate > Int.MAX_VALUE) {
+                candidate = 1L
+            }
+        }
+
+        return candidate.toInt()
+    }
+}
+
+// ================================================================
+// CUSTOM TYPING SENTENCES
+// ================================================================
+
+object TypingPhraseStorage {
+
+    private const val PREF_NAME = "ironwake_native_prefs"
+    private const val KEY_CUSTOM_PHRASES = "custom_typing_phrases"
+
+    val defaultPhrases = listOf(
+        "I am awake and in full control of my day.",
+        "Discipline beats comfort every single morning.",
+        "No snooze no excuses I am getting up right now.",
+        "Wake up stand up and dominate today.",
+        "Success starts the exact second the alarm rings."
+    )
+
+    fun loadCustomPhrases(context: Context): List<String> {
+
+        val raw = context.getSharedPreferences(
+            PREF_NAME,
+            Context.MODE_PRIVATE
+        ).getString(KEY_CUSTOM_PHRASES, null)
+            ?: return emptyList()
+
+        return try {
+
+            val array = JSONArray(raw)
+
+            (0 until array.length())
+                .map { array.optString(it) }
+                .filter { it.isNotBlank() }
+
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-
-        sensorManager?.unregisterListener(this)
+    fun loadPhrases(context: Context): List<String> {
+        return (defaultPhrases + loadCustomPhrases(context))
+            .distinct()
     }
 
-    override fun onDestroy() {
-        sensorManager?.unregisterListener(this)
-        super.onDestroy()
+    fun addPhrase(
+        context: Context,
+        phrase: String
+    ): Boolean {
+
+        val clean = phrase.trim()
+
+        if (clean.length !in 3..240) return false
+
+        val custom = loadCustomPhrases(context)
+
+        if (custom.any { it.equals(clean, true) }) {
+            return false
+        }
+
+        if (defaultPhrases.any { it.equals(clean, true) }) {
+            return false
+        }
+
+        saveCustomPhrases(context, custom + clean)
+
+        return true
     }
 
-    override fun onSensorChanged(event: SensorEvent?) {
+    fun removePhrase(
+        context: Context,
+        phrase: String
+    ): Boolean {
 
-        if (!isShakeMissionActive || event == null) {
-            return
+        val custom = loadCustomPhrases(context)
+
+        val updated = custom.filterNot {
+            it == phrase
         }
 
-        val x = event.values[0]
-        val y = event.values[1]
-        val z = event.values[2]
+        if (updated.size == custom.size) return false
 
-        val magnitude = sqrt(x * x + y * y + z * z)
+        saveCustomPhrases(context, updated)
 
-        gForceState.floatValue =
-            magnitude / SensorManager.GRAVITY_EARTH
+        return true
+    }
 
-        val oldX = previousX
-        val oldY = previousY
-        val oldZ = previousZ
+    private fun saveCustomPhrases(
+        context: Context,
+        phrases: List<String>
+    ) {
 
-        previousX = x
-        previousY = y
-        previousZ = z
+        val array = JSONArray()
 
-        if (oldX == null || oldY == null || oldZ == null) {
-            return
+        phrases.forEach {
+            array.put(it)
         }
 
-        // Detect gentle phone movement instead of demanding
-        // vigorous shaking.
+        context.getSharedPreferences(
+            PREF_NAME,
+            Context.MODE_PRIVATE
+        ).edit()
+            .putString(KEY_CUSTOM_PHRASES, array.toString())
+            .apply()
+    }
+}
 
-        val deltaX = x - oldX
-        val deltaY = y - oldY
-        val deltaZ = z - oldZ
+// ================================================================
+// EXACT ALARM SCHEDULER
+// ================================================================
 
-        val movement = sqrt(
-            deltaX * deltaX +
-                deltaY * deltaY +
-                deltaZ * deltaZ
-        ) / SensorManager.GRAVITY_EARTH
+object AlarmScheduler {
+
+    private fun nextTriggerTime(alarm: AlarmItem): Long? {
 
         val now = System.currentTimeMillis()
 
-        if (
-            movement > 0.20f &&
-            now - lastShakeTs > 650L
-        ) {
-            lastShakeTs = now
-            shakeCountState.intValue++
-        }
-    }
+        val allowedDays = alarm.repeatDays
+            .filter { it in 1..7 }
+            .ifEmpty { (1..7).toList() }
 
-    override fun onAccuracyChanged(
-        sensor: Sensor?,
-        accuracy: Int
-    ) {
-    }
+        for (offset in 0..7) {
 
-    // ============================================================
-    // SERVICE CONTROL
-    // ============================================================
+            val candidate = Calendar.getInstance()
 
-    private fun sendServiceAction(action: String) {
+            candidate.add(Calendar.DAY_OF_YEAR, offset)
 
-        val intent = Intent(
-            this,
-            AlarmForegroundService::class.java
-        ).apply {
-            this.action = action
-        }
+            candidate.set(Calendar.HOUR_OF_DAY, alarm.hour)
+            candidate.set(Calendar.MINUTE, alarm.minute)
+            candidate.set(Calendar.SECOND, 0)
+            candidate.set(Calendar.MILLISECOND, 0)
 
-        startService(intent)
-    }
-
-    private fun snoozeAlarm() {
-        val alarm = AlarmState.activeAlarm
-        if (alarm != null) {
-            AlarmScheduler.scheduleSnooze(this, alarm)
-        }
-
-        sendServiceAction(
-            AlarmForegroundService.ACTION_SNOOZE
-        )
-
-        finish()
-    }
-
-    private fun dismissAlarm() {
-        // Clear synchronously before finishing the Activity.
-        AlarmState.isRinging = false
-        AlarmState.isSirenPausedForMission = false
-
-        sendServiceAction(
-            AlarmForegroundService.ACTION_DISMISS_COMPLETE
-        )
-
-        finish()
-    }
-}
-
-// ================================================================
-// CUSTOM TYPING PHRASES
-// Uses the same storage key as TypingPhraseStorage in AlarmCore.
-// ================================================================
-
-private val DEFAULT_TYPING_SENTENCES = listOf(
-    "I am awake and in full control of my day.",
-    "Discipline beats comfort every single morning.",
-    "No snooze no excuses I am getting up right now.",
-    "Wake up stand up and dominate today.",
-    "Success starts the exact second the alarm rings."
-)
-
-private fun loadTypingSentences(
-    context: Context
-): List<String> {
-
-    val preferences = context.getSharedPreferences(
-        "ironwake_native_prefs",
-        Context.MODE_PRIVATE
-    )
-
-    val raw = preferences.getString(
-        "custom_typing_phrases",
-        null
-    )
-
-    val custom = try {
-
-        val array = JSONArray(raw ?: "[]")
-
-        (0 until array.length())
-            .map { array.optString(it).trim() }
-            .filter { it.isNotBlank() }
-
-    } catch (_: Exception) {
-        emptyList()
-    }
-
-    return (
-        DEFAULT_TYPING_SENTENCES + custom
-    ).distinct()
-}
-
-// ================================================================
-// MAIN MISSION UI
-// ================================================================
-
-@Composable
-private fun IronWakeLockScreenUI(
-    alarm: AlarmItem,
-    shakeCount: Int,
-    gForce: Float,
-
-    onShakeActiveChanged: (Boolean) -> Unit,
-    onManualShakeTap: () -> Unit,
-
-    onStartMissions: () -> Unit,
-
-    onTypingInactivity: () -> Unit,
-    onTypingResumed: () -> Unit,
-
-    onMissionTimeoutReRing: () -> Unit,
-    onAllMissionsSolved: () -> Unit,
-    onSnoozeAlarm: () -> Unit
-) {
-
-    var phase by remember {
-        mutableStateOf("ringing")
-    }
-
-    var missionIdx by remember {
-        mutableIntStateOf(0)
-    }
-
-    var timeLeft by remember {
-        mutableIntStateOf(alarm.timeoutSec)
-    }
-
-    var failedOnce by remember {
-        mutableStateOf(false)
-    }
-
-    val missions = remember(alarm) {
-        alarm.missions
-            .map { it.lowercase() }
-            .filter {
-                it in listOf("typing", "shake", "math")
-            }
-            .ifEmpty {
-                listOf("typing")
-            }
-    }
-
-    val currentMission = missions.getOrElse(missionIdx) {
-        "typing"
-    }
-
-    val isTypingMission = currentMission == "typing"
-
-    val targetShakes = when (alarm.difficulty.lowercase()) {
-        "easy" -> 4
-        "insane" -> 8
-        else -> 6
-    }
-
-    val targetSentences = when (alarm.difficulty.lowercase()) {
-        "easy" -> 1
-        "insane" -> 3
-        else -> 2
-    }
-
-    val mathQuestions = when (alarm.difficulty.lowercase()) {
-        "easy" -> 2
-        "insane" -> 5
-        else -> 3
-    }
-
-    // Activate the motion sensor only during its mission.
-    LaunchedEffect(phase, currentMission) {
-        onShakeActiveChanged(
-            phase == "mission" && currentMission == "shake"
-        )
-    }
-
-    // Typing has no overall countdown.
-    // Other missions retain their configured timeout.
-    LaunchedEffect(phase, missionIdx, currentMission) {
-
-        if (
-            phase == "mission" &&
-            !isTypingMission
-        ) {
-
-            timeLeft = alarm.timeoutSec.coerceAtLeast(5)
-
-            while (
-                timeLeft > 0 &&
-                phase == "mission"
-            ) {
-                delay(1000L)
-                timeLeft--
-            }
+            if (candidate.timeInMillis <= now) continue
 
             if (
-                timeLeft <= 0 &&
-                phase == "mission"
+                alarm.oneTime ||
+                candidate.get(Calendar.DAY_OF_WEEK) in allowedDays
             ) {
+                return candidate.timeInMillis
+            }
+        }
 
-                failedOnce = true
-                phase = "ringing"
+        return null
+    }
 
-                onMissionTimeoutReRing()
+    fun schedule(
+        context: Context,
+        alarm: AlarmItem
+    ) {
+
+        cancel(context, alarm.id)
+
+        if (!alarm.enabled) return
+
+        val alarmManager = context.getSystemService(
+            Context.ALARM_SERVICE
+        ) as AlarmManager
+
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !alarmManager.canScheduleExactAlarms()
+        ) {
+            return
+        }
+
+        val triggerAt = nextTriggerTime(alarm) ?: return
+
+        val receiverIntent = Intent(
+            context,
+            AlarmReceiver::class.java
+        ).apply {
+            putExtra("ALARM_ID", alarm.id)
+        }
+
+        val receiverPendingIntent = PendingIntent.getBroadcast(
+            context,
+            alarm.id,
+            receiverIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val dashboardIntent = Intent(
+            context,
+            MainActivity::class.java
+        )
+
+        val dashboardPendingIntent = PendingIntent.getActivity(
+            context,
+            alarm.id,
+            dashboardIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val alarmClockInfo = AlarmManager.AlarmClockInfo(
+            triggerAt,
+            dashboardPendingIntent
+        )
+
+        try {
+            alarmManager.setAlarmClock(
+                alarmClockInfo,
+                receiverPendingIntent
+            )
+        } catch (_: SecurityException) {
+            // Exact alarm permission may have been revoked.
+        }
+    }
+
+    /**
+     * Schedules a one-off snooze without modifying the saved alarm.
+     * A separate PendingIntent identity prevents it from replacing the
+     * alarm's normal repeating/one-time schedule.
+     */
+    fun scheduleSnooze(
+        context: Context,
+        alarm: AlarmItem
+    ) {
+        val alarmManager = context.getSystemService(
+            Context.ALARM_SERVICE
+        ) as AlarmManager
+
+        val snoozeIntent = Intent(
+            context,
+            AlarmReceiver::class.java
+        ).apply {
+            action = "com.ironwake.ACTION_SNOOZE"
+            putExtra("ALARM_ID", alarm.id)
+        }
+
+        val snoozeRequestCode = alarm.id xor 0x5A5A5A5A
+
+        val snoozePendingIntent = PendingIntent.getBroadcast(
+            context,
+            snoozeRequestCode,
+            snoozeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val triggerAt = System.currentTimeMillis() + 5 * 60 * 1000L
+
+        try {
+            if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                !alarmManager.canScheduleExactAlarms()
+            ) {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    snoozePendingIntent
+                )
+            } else {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    snoozePendingIntent
+                )
+            }
+        } catch (_: SecurityException) {
+            try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    snoozePendingIntent
+                )
+            } catch (_: Exception) {
+                // OS restrictions may prevent even the fallback.
             }
         }
     }
 
-    fun advanceMission() {
+    fun cancel(
+        context: Context,
+        alarmId: Int
+    ) {
 
-        if (missionIdx + 1 < missions.size) {
-            missionIdx++
+        val alarmManager = context.getSystemService(
+            Context.ALARM_SERVICE
+        ) as AlarmManager
+
+        val intent = Intent(
+            context,
+            AlarmReceiver::class.java
+        )
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            alarmId,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+
+    fun scheduleAllEnabled(context: Context) {
+
+        AlarmStorage.loadAlarms(context)
+            .filter { it.enabled }
+            .forEach {
+                schedule(context, it)
+            }
+    }
+
+    fun triggerImmediately(
+        context: Context,
+        alarm: AlarmItem
+    ) {
+
+        val intent = Intent(
+            context,
+            AlarmForegroundService::class.java
+        ).apply {
+
+            action = AlarmForegroundService.ACTION_START_ALARM
+
+            putExtra("ALARM_ID", alarm.id)
+            putExtra("ALARM_LABEL", alarm.label)
+            putExtra("ALARM_TIMEOUT", alarm.timeoutSec)
+            putExtra("ALARM_DIFFICULTY", alarm.difficulty)
+
+            putStringArrayListExtra(
+                "ALARM_MISSIONS",
+                ArrayList(alarm.missions)
+            )
+        }
+
+        context.startForegroundService(intent)
+    }
+}
+
+// ================================================================
+// ALARM RECEIVER
+// ================================================================
+
+class AlarmReceiver : BroadcastReceiver() {
+
+    override fun onReceive(
+        context: Context,
+        intent: Intent
+    ) {
+
+        val id = intent.getIntExtra("ALARM_ID", -1)
+
+        if (id < 0) return
+
+        val alarms = AlarmStorage.loadAlarms(context)
+
+        val alarm = alarms.find {
+            it.id == id
+        } ?: return
+
+        val isSnooze = intent.action == "com.ironwake.ACTION_SNOOZE"
+
+        // A snooze is allowed even if a one-time alarm was disabled
+        // after its original firing.
+        if (!isSnooze && !alarm.enabled) return
+
+        if (isSnooze) {
+            AlarmScheduler.triggerImmediately(context, alarm)
+            return
+        }
+
+        if (alarm.oneTime) {
+
+            val updated = alarms.map {
+                if (it.id == id) {
+                    it.copy(enabled = false)
+                } else {
+                    it
+                }
+            }
+
+            AlarmStorage.saveAlarms(context, updated)
+
         } else {
-            onAllMissionsSolved()
+
+            // Calculate the next matching weekday.
+            AlarmScheduler.schedule(context, alarm)
+        }
+
+        AlarmScheduler.triggerImmediately(context, alarm)
+    }
+}
+
+// ================================================================
+// BOOT RECEIVER
+// ================================================================
+
+class BootReceiver : BroadcastReceiver() {
+
+    override fun onReceive(
+        context: Context,
+        intent: Intent
+    ) {
+
+        if (
+            intent.action == Intent.ACTION_BOOT_COMPLETED ||
+            intent.action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
+            intent.action == "android.intent.action.QUICKBOOT_POWERON"
+        ) {
+            AlarmScheduler.scheduleAllEnabled(context)
         }
     }
+}
 
-    val backgroundColor = if (
-        phase == "ringing"
-    ) {
-        Color(0xFF7F1D1D)
-    } else {
-        IRON_BG
-    }
+// ================================================================
+// 45-SECOND WAKE-UP RECHECK SCHEDULER
+// ================================================================
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundColor)
-            .systemBarsPadding()
-            .imePadding()
-            .padding(16.dp)
-    ) {
+object WakeCheckScheduler {
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+    const val ACTION_MARK_AWAKE =
+        "com.ironwake.ACTION_MARK_AWAKE"
 
-            if (phase == "ringing") {
+    private const val ACTION_RECHECK =
+        "com.ironwake.ACTION_WAKE_RECHECK"
 
-                // =================================================
-                // RINGING SCREEN
-                // =================================================
+    private const val REQUEST_CODE = 4501
 
-                Surface(
-                    color = IRON_BG,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+    private const val NOTIFICATION_ID = 9045
 
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
+    fun schedule(context: Context) {
 
-                        Text(
-                            "IRONWAKE",
-                            color = Color(0xFFFDA4AF),
-                            fontWeight = FontWeight.Black,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 18.sp
-                        )
+        cancel(context)
 
-                        Spacer(Modifier.height(18.dp))
+        val alarmManager = context.getSystemService(
+            Context.ALARM_SERVICE
+        ) as AlarmManager
 
-                        Text(
-                            alarm.label,
-                            color = Color.White,
-                            fontSize = 27.sp,
-                            fontWeight = FontWeight.Black,
-                            textAlign = TextAlign.Center
-                        )
+        val triggerAt = System.currentTimeMillis() + 45_000L
 
-                        Spacer(Modifier.height(12.dp))
+        val receiverIntent = Intent(
+            context,
+            WakeCheckReceiver::class.java
+        ).apply {
+            action = ACTION_RECHECK
+        }
 
-                        Text(
-                            "Required Missions",
-                            color = Color(0xFFFECDD3),
-                            fontSize = 13.sp
-                        )
+        val receiverPI = PendingIntent.getBroadcast(
+            context,
+            REQUEST_CODE,
+            receiverIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
 
-                        Text(
-                            missions.joinToString(" → ").uppercase(),
-                            color = IRON_BLUE,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
+        val dashboardPI = PendingIntent.getActivity(
+            context,
+            REQUEST_CODE,
+            Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
 
-                        if (failedOnce) {
+        try {
 
-                            Spacer(Modifier.height(18.dp))
+            if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                !alarmManager.canScheduleExactAlarms()
+            ) {
 
-                            Text(
-                                "MISSION TIME EXPIRED",
-                                color = Color(0xFFFBBF24),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Button(
-                    onClick = {
-
-                        missionIdx = 0
-                        failedOnce = false
-                        phase = "mission"
-
-                        onStartMissions()
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = Color.Black
-                    ),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(62.dp)
-                ) {
-
-                    Text(
-                        "START MISSIONS",
-                        fontWeight = FontWeight.Black,
-                        fontSize = 16.sp
-                    )
-                }
+                // Best-effort fallback when exact alarms are unavailable.
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    receiverPI
+                )
 
             } else {
 
-                // =================================================
-                // MISSION HEADER
-                // =================================================
+                val clockInfo = AlarmManager.AlarmClockInfo(
+                    triggerAt,
+                    dashboardPI
+                )
 
-                Surface(
-                    color = IRON_CARD,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(
-                            1.dp,
-                            Color(0xFF334155),
-                            RoundedCornerShape(18.dp)
-                        )
-                ) {
-
-                    Column(
-                        modifier = Modifier.padding(16.dp)
-                    ) {
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-
-                            Text(
-                                "MISSION ${missionIdx + 1} / ${missions.size}",
-                                color = Color(0xFFFBBF24),
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            TextButton(
-                                onClick = onSnoozeAlarm
-                            ) {
-                                Text(
-                                    "SNOOZE · 5 MIN",
-                                    color = IRON_GREEN,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        Text(
-                            when (currentMission) {
-                                "typing" -> "Typing challenge"
-                                "shake" -> "Motion challenge"
-                                else -> "Math challenge"
-                            },
-                            color = Color.White,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        if (!isTypingMission) {
-
-                            Spacer(Modifier.height(10.dp))
-
-                            Text(
-                                "TIME REMAINING: ${timeLeft}s",
-                                color = if (timeLeft <= 8) IRON_RED
-                                else Color(0xFFFBBF24),
-                                fontWeight = FontWeight.Black,
-                                fontFamily = FontFamily.Monospace
-                            )
-
-                            LinearProgressIndicator(
-                                progress = {
-                                    (
-                                        timeLeft.toFloat() /
-                                            alarm.timeoutSec.coerceAtLeast(5)
-                                        ).coerceIn(0f, 1f)
-                                },
-                                color = if (timeLeft <= 8) IRON_RED
-                                else IRON_GREEN,
-                                trackColor = Color(0xFF1E293B),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                            )
-                        }
-                    }
-                }
-
-                // =================================================
-                // CURRENT MISSION
-                // =================================================
-
-                Surface(
-                    color = IRON_CARD,
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(
-                            1.dp,
-                            Color(0xFF334155),
-                            RoundedCornerShape(24.dp)
-                        )
-                ) {
-
-                    Box(
-                        modifier = Modifier.padding(18.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-
-                        when (currentMission) {
-
-                            "typing" -> TypingMissionView(
-                                sentenceCount = targetSentences,
-                                difficulty = alarm.difficulty,
-
-                                onTypingInactivity = onTypingInactivity,
-                                onTypingResumed = onTypingResumed,
-
-                                onComplete = {
-                                    advanceMission()
-                                }
-                            )
-
-                            "shake" -> ShakeMissionView(
-                                currentShakes = shakeCount,
-                                targetShakes = targetShakes,
-                                gForce = gForce,
-                                onFallbackTap = onManualShakeTap,
-                                onComplete = {
-                                    advanceMission()
-                                }
-                            )
-
-                            else -> MathMissionView(
-                                questionCount = mathQuestions,
-                                onComplete = {
-                                    advanceMission()
-                                }
-                            )
-                        }
-                    }
-                }
+                alarmManager.setAlarmClock(
+                    clockInfo,
+                    receiverPI
+                )
             }
 
-            // A temporary snooze is available from the ringing screen.
-            if (phase == "ringing") {
+        } catch (_: SecurityException) {
 
-                OutlinedButton(
-                    onClick = onSnoozeAlarm,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = Color.White
-                    )
-                ) {
-                    Text(
-                        "SNOOZE · 5 MIN",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+            try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    receiverPI
+                )
+            } catch (_: Exception) {
+                // Device or OS restrictions may prevent scheduling.
             }
         }
+    }
 
+    fun markAwake(context: Context) {
+
+        val intent = Intent(
+            context,
+            WakeCheckReceiver::class.java
+        ).apply {
+            action = ACTION_MARK_AWAKE
+        }
+
+        context.sendBroadcast(intent)
+    }
+
+    fun cancel(context: Context) {
+
+        val alarmManager = context.getSystemService(
+            Context.ALARM_SERVICE
+        ) as AlarmManager
+
+        val intent = Intent(
+            context,
+            WakeCheckReceiver::class.java
+        ).apply {
+            action = ACTION_RECHECK
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+
+    fun notificationId(): Int = NOTIFICATION_ID
+}
+
+// ================================================================
+// WAKE CHECK NOTIFICATION RECEIVER
+// ================================================================
+
+class WakeCheckReceiver : BroadcastReceiver() {
+
+    override fun onReceive(
+        context: Context,
+        intent: Intent
+    ) {
+
+        val notificationManager = context.getSystemService(
+            Context.NOTIFICATION_SERVICE
+        ) as NotificationManager
+
+        if (intent.action == WakeCheckScheduler.ACTION_MARK_AWAKE) {
+
+            WakeCheckScheduler.cancel(context)
+
+            notificationManager.cancel(
+                WakeCheckScheduler.notificationId()
+            )
+
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+
+            val channel = NotificationChannel(
+                "ironwake_wake_check",
+                "Wake-Up Recheck",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Post-dismissal wake-up confirmation"
+            }
+
+            notificationManager.createNotificationChannel(channel)
+        }
+
+        val awakeIntent = Intent(
+            context,
+            WakeCheckReceiver::class.java
+        ).apply {
+            action = WakeCheckScheduler.ACTION_MARK_AWAKE
+        }
+
+        val awakePI = PendingIntent.getBroadcast(
+            context,
+            4502,
+            awakeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val openDashboardPI = PendingIntent.getActivity(
+            context,
+            4503,
+            Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(
+            context,
+            "ironwake_wake_check"
+        )
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("IRONWAKE — WAKE CHECK")
+            .setContentText("Are you actually awake? Confirm your status.")
+            .setContentIntent(openDashboardPI)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(false)
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    android.R.drawable.ic_menu_view,
+                    "I'M AWAKE",
+                    awakePI
+                ).build()
+            )
+            .build()
+
+        try {
+            notificationManager.notify(
+                WakeCheckScheduler.notificationId(),
+                notification
+            )
+        } catch (_: SecurityException) {
+            // Notification permission may be disabled.
+        }
     }
 }
 
 // ================================================================
-// TYPING MISSION
-// 5-SECOND INACTIVITY TIMER, NO TOTAL COUNTDOWN
+// FOREGROUND ALARM SERVICE
 // ================================================================
 
-@Composable
-private fun TypingMissionView(
-    sentenceCount: Int,
-    difficulty: String,
+class AlarmForegroundService : Service() {
 
-    onTypingInactivity: () -> Unit,
-    onTypingResumed: () -> Unit,
+    companion object {
 
-    onComplete: () -> Unit
-) {
+        const val CHANNEL_ID = "ironwake_critical_alarm_channel"
 
-    val context = androidx.compose.ui.platform.LocalContext.current
+        const val NOTIF_ID = 9001
 
-    val phrases = remember(context) {
-        loadTypingSentences(context).shuffled()
+        const val ACTION_START_ALARM =
+            "com.ironwake.START_ALARM"
+
+        const val ACTION_PAUSE_FOR_MISSION =
+            "com.ironwake.PAUSE_MISSION"
+
+        const val ACTION_RESUME_ESCALATED =
+            "com.ironwake.RESUME_ESCALATED"
+
+        const val ACTION_DISMISS_COMPLETE =
+            "com.ironwake.DISMISS_COMPLETE"
+
+        const val ACTION_SNOOZE =
+            "com.ironwake.SNOOZE"
     }
 
-    val actualCount = sentenceCount.coerceAtLeast(1)
+    private var wakeLock: PowerManager.WakeLock? = null
 
-    var sentenceIndex by remember {
-        mutableIntStateOf(0)
-    }
+    private var audioThread: Thread? = null
 
-    var typed by remember {
-        mutableStateOf("")
-    }
+    private var mediaPlayer: MediaPlayer? = null
 
-    var pasteWarning by remember {
-        mutableStateOf(false)
-    }
+    private var vibrator: Vibrator? = null
 
-    var hasTimedOut by remember {
-        mutableStateOf(false)
-    }
+    private var tts: TextToSpeech? = null
 
-    var lastKeystrokeAt by remember {
-        mutableLongStateOf(0L)
-    }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    var inactivityRemaining by remember {
-        mutableLongStateOf(5000L)
-    }
+    private var audioStartRequested = false
 
-    val target = phrases.getOrElse(sentenceIndex) {
-        phrases.first()
-    }
+    private var ttsPending = false
 
-    // ------------------------------------------------------------
-    // LIVE INACTIVITY TIMER
-    // ------------------------------------------------------------
+    private var speechSession = 0
 
-    LaunchedEffect(lastKeystrokeAt, hasTimedOut) {
+    private var speechTimeoutRunnable: Runnable? = null
 
-        if (
-            lastKeystrokeAt == 0L ||
-            hasTimedOut
-        ) {
+    override fun onBind(intent: Intent?): IBinder? = null
 
-            inactivityRemaining = 5000L
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
 
-            return@LaunchedEffect
-        }
+        when (intent?.action) {
 
-        while (true) {
+            ACTION_PAUSE_FOR_MISSION -> {
 
-            val elapsed =
-                System.currentTimeMillis() - lastKeystrokeAt
+                AlarmState.isSirenPausedForMission = true
 
-            val remaining = (
-                5000L - elapsed
-                ).coerceAtLeast(0L)
+                stopVibration()
 
-            inactivityRemaining = remaining
-
-            if (remaining <= 0L) {
-
-                hasTimedOut = true
-
-                // Siren resumes without leaving the typing screen.
-                onTypingInactivity()
-
-                if (difficulty.equals("insane", true)) {
-
-                    // Insane difficulty clears the current input.
-                    typed = ""
+                try {
+                    mediaPlayer?.pause()
+                } catch (_: Exception) {
                 }
 
-                break
+                invalidateSpeech()
+
+                return START_STICKY
             }
 
-            delay(50L)
-        }
-    }
+            ACTION_RESUME_ESCALATED -> {
 
-    // ------------------------------------------------------------
-    // CHARACTER HIGHLIGHTING
-    // ------------------------------------------------------------
+                if (!AlarmState.isRinging) {
+                    return START_NOT_STICKY
+                }
 
-    val highlightedTarget = buildAnnotatedString {
+                invalidateSpeech()
 
-        target.forEachIndexed { index, character ->
+                AlarmState.isSirenPausedForMission = false
 
-            val characterColor = when {
+                AlarmState.intensityLevel =
+                    (AlarmState.intensityLevel + 1).coerceAtMost(5)
 
-                index >= typed.length -> IRON_BLUE
+                // Escalation switches to the synthesized alarm.
+                releaseCustomPlayer()
 
-                typed[index] == character -> IRON_GREEN
+                audioStartRequested = true
 
-                else -> IRON_RED
+                startSynthesizedSiren()
+
+                startVibrationLoop()
+
+                launchLockScreen()
+
+                return START_STICKY
             }
 
-            pushStyle(
-                SpanStyle(color = characterColor)
-            )
+            ACTION_SNOOZE -> {
 
-            append(character.toString())
+                // Snoozing stops the current ring without creating
+                // the post-dismissal wake-up confirmation.
+                stopAlarmAndSelf(scheduleWakeCheck = false)
 
-            pop()
-        }
-    }
+                return START_NOT_STICKY
+            }
 
-    val remainingSeconds =
-        inactivityRemaining / 1000f
+            ACTION_DISMISS_COMPLETE -> {
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
+                stopAlarmAndSelf()
 
-        Text(
-            "⌨ TYPE THE SENTENCE",
-            color = Color.White,
-            fontWeight = FontWeight.Black,
-            fontSize = 17.sp
-        )
+                return START_NOT_STICKY
+            }
 
-        Text(
-            "SENTENCE ${sentenceIndex + 1} / $actualCount",
-            color = Color(0xFFFBBF24),
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp
-        )
+            else -> {
 
-        Surface(
-            color = IRON_BG,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+                if (intent == null) {
+                    return START_NOT_STICKY
+                }
 
-            Text(
-                text = highlightedTarget,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 16.sp,
-                lineHeight = 26.sp,
-                modifier = Modifier.padding(16.dp)
-            )
-        }
+                val id = intent.getIntExtra("ALARM_ID", 1001)
 
-        // --------------------------------------------------------
-        // 5-SECOND INACTIVITY BAR
-        // --------------------------------------------------------
+                val storedAlarm = AlarmStorage.loadAlarms(this)
+                    .find { it.id == id }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
+                val label = intent.getStringExtra("ALARM_LABEL")
+                    ?: storedAlarm?.label
+                    ?: "WAKE UP"
 
-            Text(
-                "INACTIVITY TIMER",
-                color = Color(0xFF94A3B8),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
+                val missions = intent.getStringArrayListExtra(
+                    "ALARM_MISSIONS"
+                ) ?: arrayListOf("typing", "shake")
 
-            Text(
-                if (lastKeystrokeAt == 0L) {
-                    "WAITING FOR INPUT"
+                val timeout = intent.getIntExtra(
+                    "ALARM_TIMEOUT",
+                    40
+                )
+
+                val difficulty = intent.getStringExtra(
+                    "ALARM_DIFFICULTY"
+                ) ?: "normal"
+
+                AlarmState.activeAlarm = storedAlarm ?: AlarmItem(
+                    id = id,
+                    hour = 0,
+                    minute = 0,
+                    label = label,
+                    missions = missions,
+                    timeoutSec = timeout,
+                    difficulty = difficulty
+                )
+
+                AlarmState.isRinging = true
+                AlarmState.isSirenPausedForMission = false
+                AlarmState.intensityLevel = 1
+
+                audioStartRequested = false
+
+                invalidateSpeech()
+                releaseCustomPlayer()
+
+                createNotificationChannel()
+
+                val notification = buildFullScreenNotification(label)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+
+                    startForeground(
+                        NOTIF_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+
                 } else {
-                    "${String.format(Locale.US, "%.1f", remainingSeconds)}s"
-                },
-                color = if (
-                    hasTimedOut ||
-                    inactivityRemaining <= 1500L
-                ) IRON_RED else IRON_GREEN,
-                fontWeight = FontWeight.Black,
-                fontFamily = FontFamily.Monospace
-            )
+
+                    startForeground(
+                        NOTIF_ID,
+                        notification
+                    )
+                }
+
+                acquireWakeLock()
+
+                startVibrationLoop()
+
+                launchLockScreen()
+
+                startLabelSpeechOrAudio(label)
+
+                return START_STICKY
+            }
+        }
+    }
+
+    // ============================================================
+    // OPTIONAL SPOKEN ALARM LABEL
+    // ============================================================
+
+    private fun startLabelSpeechOrAudio(label: String) {
+
+        val alarm = AlarmState.activeAlarm
+
+        if (alarm?.speakLabel != true) {
+            startAlarmAudio()
+            return
         }
 
-        LinearProgressIndicator(
-            progress = {
-                (inactivityRemaining / 5000f).coerceIn(0f, 1f)
-            },
-            color = if (
-                hasTimedOut ||
-                inactivityRemaining <= 1500L
-            ) IRON_RED else IRON_GREEN,
-            trackColor = Color(0xFF334155),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(10.dp)
-        )
+        val session = ++speechSession
 
-        if (hasTimedOut) {
+        ttsPending = true
 
-            Text(
-                "INACTIVITY DETECTED. ALARM AUDIO RESUMED. " +
-                    "TYPE AGAIN TO PAUSE IT.",
-                color = IRON_RED,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
-        } else {
+        tts = TextToSpeech(this) { status ->
 
-            Text(
-                "Keep typing to maintain the 5-second timer.",
-                color = Color(0xFF94A3B8),
-                fontSize = 11.sp
-            )
+            if (
+                session != speechSession ||
+                !AlarmState.isRinging ||
+                AlarmState.isSirenPausedForMission
+            ) {
+                ttsPending = false
+
+            } else if (status != TextToSpeech.SUCCESS) {
+
+                ttsPending = false
+                startAlarmAudio()
+
+            } else {
+
+                val engine = tts
+
+                if (engine == null) {
+
+                    ttsPending = false
+                    startAlarmAudio()
+
+                } else {
+
+                    engine.language = Locale.getDefault()
+
+                    engine.setOnUtteranceProgressListener(
+                        object : UtteranceProgressListener() {
+
+                            override fun onStart(utteranceId: String?) {
+                            }
+
+                            override fun onDone(utteranceId: String?) {
+                                completeSpeech(session)
+                            }
+
+                            override fun onError(utteranceId: String?) {
+                                completeSpeech(session)
+                            }
+                        }
+                    )
+
+                    val result = engine.speak(
+                        label,
+                        TextToSpeech.QUEUE_FLUSH,
+                        null,
+                        "IRONWAKE_LABEL"
+                    )
+
+                    if (result == TextToSpeech.ERROR) {
+                        completeSpeech(session)
+                    }
+                }
+            }
         }
 
-        // --------------------------------------------------------
-        // INPUT FIELD
-        // --------------------------------------------------------
+        // Prevent a broken or unavailable TTS engine from delaying
+        // the actual alarm indefinitely.
+        val timeout = Runnable {
 
-        OutlinedTextField(
-            value = typed,
+            if (
+                ttsPending &&
+                session == speechSession &&
+                AlarmState.isRinging &&
+                !AlarmState.isSirenPausedForMission
+            ) {
 
-            onValueChange = { incoming ->
+                ttsPending = false
 
-                // Reject multi-character insertions.
-                // This blocks ordinary multi-character pastes.
-                val addedCharacters =
-                    incoming.length - typed.length
+                try {
+                    tts?.stop()
+                } catch (_: Exception) {
+                }
+
+                startAlarmAudio()
+            }
+        }
+
+        speechTimeoutRunnable = timeout
+
+        mainHandler.postDelayed(timeout, 12000L)
+    }
+
+    private fun completeSpeech(session: Int) {
+
+        mainHandler.post {
+
+            if (
+                session == speechSession &&
+                ttsPending
+            ) {
+
+                ttsPending = false
+
+                speechTimeoutRunnable?.let {
+                    mainHandler.removeCallbacks(it)
+                }
 
                 if (
-                    addedCharacters > 1 ||
-                    incoming.length > target.length
+                    AlarmState.isRinging &&
+                    !AlarmState.isSirenPausedForMission
+                ) {
+                    startAlarmAudio()
+                }
+            }
+        }
+    }
+
+    private fun invalidateSpeech() {
+
+        speechSession++
+
+        ttsPending = false
+
+        speechTimeoutRunnable?.let {
+            mainHandler.removeCallbacks(it)
+        }
+
+        speechTimeoutRunnable = null
+
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ============================================================
+    // CUSTOM AUDIO WITH SYNTHESIZED FALLBACK
+    // ============================================================
+
+    private fun startAlarmAudio() {
+
+        if (
+            audioStartRequested ||
+            !AlarmState.isRinging ||
+            AlarmState.isSirenPausedForMission
+        ) {
+            return
+        }
+
+        audioStartRequested = true
+
+        val audioPath = AlarmState.activeAlarm?.audioFilePath
+
+        if (!audioPath.isNullOrBlank()) {
+
+            val file = File(audioPath)
+
+            if (file.isFile && file.canRead()) {
+                startCustomAudio(file)
+                return
+            }
+        }
+
+        startSynthesizedSiren()
+    }
+
+    private fun startCustomAudio(file: File) {
+
+        val player = MediaPlayer()
+
+        mediaPlayer = player
+
+        try {
+
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+
+            player.isLooping = true
+
+            player.setOnPreparedListener { prepared ->
+
+                if (
+                    AlarmState.isRinging &&
+                    !AlarmState.isSirenPausedForMission
                 ) {
 
-                    pasteWarning = true
-                    return@OutlinedTextField
-                }
-
-                if (incoming == typed) {
-                    return@OutlinedTextField
-                }
-
-                pasteWarning = false
-
-                // Resume mission audio pause as soon as typing resumes.
-                if (hasTimedOut) {
-
-                    hasTimedOut = false
-
-                    onTypingResumed()
-                }
-
-                typed = incoming
-
-                lastKeystrokeAt = System.currentTimeMillis()
-
-                // Sentence completed.
-                if (incoming == target) {
-
-                    if (sentenceIndex + 1 >= actualCount) {
-
-                        onComplete()
-
-                    } else {
-
-                        sentenceIndex++
-
-                        typed = ""
-
-                        lastKeystrokeAt = 0L
-
-                        inactivityRemaining = 5000L
+                    try {
+                        prepared.start()
+                    } catch (_: Exception) {
+                        releaseCustomPlayer(prepared)
+                        startSynthesizedSiren()
                     }
+
+                } else {
+
+                    releaseCustomPlayer(prepared)
                 }
-            },
-
-            placeholder = {
-                Text(
-                    "Type manually...",
-                    color = Color(0xFF64748B)
-                )
-            },
-
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.None,
-                autoCorrect = false,
-                keyboardType = KeyboardType.Ascii
-            ),
-
-            singleLine = true,
-
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = IRON_RED,
-                unfocusedBorderColor = Color(0xFF475569),
-                cursorColor = IRON_GREEN
-            ),
-
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        if (pasteWarning) {
-
-            Text(
-                "MULTI-CHARACTER PASTE BLOCKED. TYPE MANUALLY.",
-                color = IRON_RED,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp
-            )
-        }
-
-        if (difficulty.equals("insane", true)) {
-
-            Text(
-                "INSANE MODE: INACTIVITY CLEARS YOUR CURRENT INPUT.",
-                color = Color(0xFFFBBF24),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-    }
-}
-
-// ================================================================
-// MOTION MISSION
-// ================================================================
-
-@Composable
-private fun ShakeMissionView(
-    currentShakes: Int,
-    targetShakes: Int,
-    gForce: Float,
-    onFallbackTap: () -> Unit,
-    onComplete: () -> Unit
-) {
-
-    LaunchedEffect(currentShakes) {
-
-        if (currentShakes >= targetShakes) {
-            onComplete()
-        }
-    }
-
-    val progress = (
-        currentShakes.toFloat() /
-            targetShakes.coerceAtLeast(1)
-        ).coerceIn(0f, 1f)
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-
-        Text(
-            "📱 MOVE YOUR PHONE GENTLY",
-            color = Color.White,
-            fontWeight = FontWeight.Black,
-            fontSize = 17.sp,
-            textAlign = TextAlign.Center
-        )
-
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(155.dp)
-                .border(
-                    6.dp,
-                    IRON_RED,
-                    CircleShape
-                )
-                .background(
-                    IRON_BG,
-                    CircleShape
-                )
-        ) {
-
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-
-                Text(
-                    "${(progress * 100).toInt()}%",
-                    color = Color.White,
-                    fontSize = 34.sp,
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace
-                )
-
-                Text(
-                    "$currentShakes / $targetShakes",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-
-                Text(
-                    "${String.format(Locale.US, "%.1f", gForce)} G",
-                    color = Color(0xFFFBBF24),
-                    fontSize = 12.sp
-                )
             }
+
+            player.setOnErrorListener { failedPlayer, _, _ ->
+
+                releaseCustomPlayer(failedPlayer)
+
+                if (
+                    AlarmState.isRinging &&
+                    !AlarmState.isSirenPausedForMission
+                ) {
+                    startSynthesizedSiren()
+                }
+
+                true
+            }
+
+            player.setDataSource(file.absolutePath)
+
+            player.prepareAsync()
+
+        } catch (_: Exception) {
+
+            releaseCustomPlayer(player)
+
+            startSynthesizedSiren()
         }
-
-        LinearProgressIndicator(
-            progress = { progress },
-            color = IRON_GREEN,
-            trackColor = Color(0xFF1E293B),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(10.dp)
-        )
-
-        OutlinedButton(
-            onClick = onFallbackTap,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-
-            Text(
-                "MANUAL MOTION CHECK",
-                color = Color(0xFF94A3B8),
-                fontSize = 12.sp
-            )
-        }
-    }
-}
-
-// ================================================================
-// MATH MISSION
-// ================================================================
-
-@Composable
-private fun MathMissionView(
-    questionCount: Int,
-    onComplete: () -> Unit
-) {
-
-    fun nextProblem(): Pair<String, Int> {
-
-        val a = Random.nextInt(12, 55)
-        val b = Random.nextInt(9, 40)
-
-        return "$a + $b = ?" to (a + b)
     }
 
-    var solved by remember {
-        mutableIntStateOf(0)
-    }
-
-    var problem by remember {
-        mutableStateOf(nextProblem())
-    }
-
-    var input by remember {
-        mutableStateOf("")
-    }
-
-    var wrong by remember {
-        mutableStateOf(false)
-    }
-
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier.fillMaxWidth()
+    private fun releaseCustomPlayer(
+        playerToRelease: MediaPlayer? = mediaPlayer
     ) {
 
-        Text(
-            "🧮 MATH CHALLENGE",
-            color = IRON_GREEN,
-            fontWeight = FontWeight.Black
-        )
+        if (playerToRelease == null) return
 
-        Text(
-            "$solved / $questionCount COMPLETED",
-            color = Color(0xFF94A3B8),
-            fontFamily = FontFamily.Monospace
-        )
-
-        Text(
-            problem.first,
-            color = Color.White,
-            fontSize = 34.sp,
-            fontWeight = FontWeight.Black,
-            fontFamily = FontFamily.Monospace
-        )
-
-        Surface(
-            color = IRON_BG,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(
-                    2.dp,
-                    if (wrong) IRON_RED else Color(0xFF334155),
-                    RoundedCornerShape(14.dp)
-                )
-        ) {
-
-            Text(
-                input.ifEmpty { "_" },
-                color = Color(0xFFFBBF24),
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(14.dp)
-            )
+        if (mediaPlayer === playerToRelease) {
+            mediaPlayer = null
         }
 
-        val rows = listOf(
-            listOf("1", "2", "3"),
-            listOf("4", "5", "6"),
-            listOf("7", "8", "9"),
-            listOf("⌫", "0", "OK")
-        )
+        try {
+            playerToRelease.reset()
+        } catch (_: Exception) {
+        }
 
-        rows.forEach { row ->
+        try {
+            playerToRelease.release()
+        } catch (_: Exception) {
+        }
+    }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+    // ============================================================
+    // SYNTHESIZED DUAL-TONE ALARM
+    // ============================================================
 
-                row.forEach { key ->
+    private fun startSynthesizedSiren() {
 
-                    Button(
-                        onClick = {
+        if (audioThread?.isAlive == true) return
 
-                            wrong = false
+        audioThread = thread(
+            isDaemon = true,
+            name = "IronWakeSirenThread"
+        ) {
 
-                            when (key) {
+            val sampleRate = 22050
 
-                                "⌫" -> {
+            val minBuffer = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
 
-                                    if (input.isNotEmpty()) {
-                                        input = input.dropLast(1)
-                                    }
-                                }
+            if (minBuffer < 0) return@thread
 
-                                "OK" -> {
+            val bufferSize = maxOf(minBuffer, 4096)
 
-                                    if (
-                                        input.toIntOrNull() == problem.second
-                                    ) {
-
-                                        solved++
-
-                                        if (solved >= questionCount) {
-
-                                            onComplete()
-
-                                        } else {
-
-                                            problem = nextProblem()
-                                            input = ""
-                                        }
-
-                                    } else {
-
-                                        wrong = true
-                                        input = ""
-                                    }
-                                }
-
-                                else -> {
-
-                                    if (input.length < 4) {
-                                        input += key
-                                    }
-                                }
-                            }
-                        },
-
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = when (key) {
-                                "OK" -> Color(0xFF059669)
-                                "⌫" -> Color(0xFF7F1D1D)
-                                else -> Color(0xFF1E293B)
-                            }
-                        ),
-
-                        shape = RoundedCornerShape(12.dp),
-
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(52.dp)
-                    ) {
-
-                        Text(
-                            key,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(
+                            AudioAttributes.CONTENT_TYPE_SONIFICATION
                         )
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(
+                            AudioFormat.ENCODING_PCM_16BIT
+                        )
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(
+                            AudioFormat.CHANNEL_OUT_MONO
+                        )
+                        .build()
+                )
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+
+            val chunk = ShortArray(2048)
+
+            var phase = 0.0
+            var stepCounter = 0
+
+            try {
+
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    return@thread
+                }
+
+                // Respects the user's system alarm-volume setting.
+                track.play()
+
+                while (AlarmState.isRinging) {
+
+                    if (AlarmState.isSirenPausedForMission) {
+
+                        chunk.fill(0)
+
+                        track.write(
+                            chunk,
+                            0,
+                            chunk.size
+                        )
+
+                        Thread.sleep(60L)
+
+                        continue
                     }
+
+                    val level = AlarmState.intensityLevel
+
+                    val frequency = if ((stepCounter / 4) % 2 == 0) {
+                        880.0 + level * 45.0
+                    } else {
+                        660.0 + level * 30.0
+                    }
+
+                    val phaseIncrement =
+                        2.0 * PI * frequency / sampleRate
+
+                    for (i in chunk.indices) {
+
+                        val raw =
+                            sin(phase) +
+                            0.30 * sin(phase * 3.0)
+
+                        val clipped = raw.coerceIn(-1.0, 1.0)
+
+                        chunk[i] = (
+                            clipped * Short.MAX_VALUE * 0.55
+                        ).toInt().toShort()
+
+                        phase += phaseIncrement
+
+                        if (phase > 2.0 * PI) {
+                            phase -= 2.0 * PI
+                        }
+                    }
+
+                    track.write(
+                        chunk,
+                        0,
+                        chunk.size
+                    )
+
+                    stepCounter++
+                }
+
+            } catch (_: Exception) {
+
+            } finally {
+
+                try {
+                    track.stop()
+                } catch (_: Exception) {
+                }
+
+                try {
+                    track.release()
+                } catch (_: Exception) {
                 }
             }
         }
+    }
+
+    // ============================================================
+    // VIBRATION
+    // ============================================================
+
+    private fun startVibrationLoop() {
+
+        try {
+
+            vibrator = if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            ) {
+
+                val vm = getSystemService(
+                    Context.VIBRATOR_MANAGER_SERVICE
+                ) as VibratorManager
+
+                vm.defaultVibrator
+
+            } else {
+
+                @Suppress("DEPRECATION")
+                getSystemService(
+                    Context.VIBRATOR_SERVICE
+                ) as Vibrator
+            }
+
+            val pattern = longArrayOf(
+                0,
+                500,
+                200,
+                500,
+                300
+            )
+
+            vibrator?.vibrate(
+                VibrationEffect.createWaveform(pattern, 0)
+            )
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopVibration() {
+
+        try {
+            vibrator?.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    // ============================================================
+    // WAKE LOCK
+    // ============================================================
+
+    private fun acquireWakeLock() {
+
+        try {
+
+            val pm = getSystemService(
+                Context.POWER_SERVICE
+            ) as PowerManager
+
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "IRONWAKE::AlarmWakeLock"
+            )
+
+            wakeLock?.acquire(10 * 60 * 1000L)
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+
+        try {
+
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+
+        } catch (_: Exception) {
+        }
+
+        wakeLock = null
+    }
+
+    // ============================================================
+    // LOCK SCREEN LAUNCH
+    // ============================================================
+
+    private fun launchLockScreen() {
+
+        val intent = Intent(
+            this,
+            AlarmLockActivity::class.java
+        ).apply {
+
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            )
+        }
+
+        startActivity(intent)
+    }
+
+    // ============================================================
+    // NOTIFICATION
+    // ============================================================
+
+    private fun createNotificationChannel() {
+
+        val manager = getSystemService(
+            Context.NOTIFICATION_SERVICE
+        ) as NotificationManager
+
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "IRONWAKE Alarm",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+
+            description = "IRONWAKE alarm notifications"
+
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+
+            // Audio is played by the foreground service.
+            setSound(null, null)
+        }
+
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildFullScreenNotification(
+        label: String
+    ): Notification {
+
+        val lockIntent = Intent(
+            this,
+            AlarmLockActivity::class.java
+        ).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
+        }
+
+        val fullScreenPI = PendingIntent.getActivity(
+            this,
+            0,
+            lockIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(
+            this,
+            CHANNEL_ID
+        )
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("IRONWAKE ALARM")
+            .setContentText("$label — Complete your missions.")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setFullScreenIntent(fullScreenPI, true)
+            .build()
+    }
+
+    // ============================================================
+    // DISMISSAL AND CLEANUP
+    // ============================================================
+
+    private fun stopAlarmAndSelf(
+        scheduleWakeCheck: Boolean = true
+    ) {
+
+        AlarmState.isRinging = false
+
+        AlarmState.isSirenPausedForMission = false
+
+        // Normal dismissal schedules the wake-up confirmation.
+        if (scheduleWakeCheck) {
+            WakeCheckScheduler.schedule(this)
+        } else {
+            WakeCheckScheduler.cancel(this)
+        }
+
+        mainHandler.removeCallbacksAndMessages(null)
+
+        invalidateSpeech()
+
+        releaseCustomPlayer()
+
+        stopVibration()
+
+        releaseWakeLock()
+
+        try {
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
+
+        tts = null
+
+        stopForeground(STOP_FOREGROUND_REMOVE)
+
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+
+        AlarmState.isRinging = false
+
+        AlarmState.isSirenPausedForMission = false
+
+        mainHandler.removeCallbacksAndMessages(null)
+
+        invalidateSpeech()
+
+        releaseCustomPlayer()
+
+        stopVibration()
+
+        releaseWakeLock()
+
+        try {
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
+
+        tts = null
+
+        super.onDestroy()
     }
 }
