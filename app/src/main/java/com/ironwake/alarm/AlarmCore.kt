@@ -1,4 +1,3 @@
-
 package com.ironwake.alarm
 
 import android.app.AlarmManager
@@ -463,6 +462,69 @@ object AlarmScheduler {
         }
     }
 
+    /**
+     * Schedules a one-off snooze without modifying the saved alarm.
+     * A separate PendingIntent identity prevents it from replacing the
+     * alarm's normal repeating/one-time schedule.
+     */
+    fun scheduleSnooze(
+        context: Context,
+        alarm: AlarmItem
+    ) {
+        val alarmManager = context.getSystemService(
+            Context.ALARM_SERVICE
+        ) as AlarmManager
+
+        val snoozeIntent = Intent(
+            context,
+            AlarmReceiver::class.java
+        ).apply {
+            action = "com.ironwake.ACTION_SNOOZE"
+            putExtra("ALARM_ID", alarm.id)
+        }
+
+        val snoozeRequestCode = alarm.id xor 0x5A5A5A5A
+
+        val snoozePendingIntent = PendingIntent.getBroadcast(
+            context,
+            snoozeRequestCode,
+            snoozeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val triggerAt = System.currentTimeMillis() + 5 * 60 * 1000L
+
+        try {
+            if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                !alarmManager.canScheduleExactAlarms()
+            ) {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    snoozePendingIntent
+                )
+            } else {
+                alarmManager.setExactAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    snoozePendingIntent
+                )
+            }
+        } catch (_: SecurityException) {
+            try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAt,
+                    snoozePendingIntent
+                )
+            } catch (_: Exception) {
+                // OS restrictions may prevent even the fallback.
+            }
+        }
+    }
+
     fun cancel(
         context: Context,
         alarmId: Int
@@ -546,7 +608,16 @@ class AlarmReceiver : BroadcastReceiver() {
             it.id == id
         } ?: return
 
-        if (!alarm.enabled) return
+        val isSnooze = intent.action == "com.ironwake.ACTION_SNOOZE"
+
+        // A snooze is allowed even if a one-time alarm was disabled
+        // after its original firing.
+        if (!isSnooze && !alarm.enabled) return
+
+        if (isSnooze) {
+            AlarmScheduler.triggerImmediately(context, alarm)
+            return
+        }
 
         if (alarm.oneTime) {
 
@@ -839,6 +910,9 @@ class AlarmForegroundService : Service() {
 
         const val ACTION_DISMISS_COMPLETE =
             "com.ironwake.DISMISS_COMPLETE"
+
+        const val ACTION_SNOOZE =
+            "com.ironwake.SNOOZE"
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -912,6 +986,15 @@ class AlarmForegroundService : Service() {
                 launchLockScreen()
 
                 return START_STICKY
+            }
+
+            ACTION_SNOOZE -> {
+
+                // Snoozing stops the current ring without creating
+                // the post-dismissal wake-up confirmation.
+                stopAlarmAndSelf(scheduleWakeCheck = false)
+
+                return START_NOT_STICKY
             }
 
             ACTION_DISMISS_COMPLETE -> {
@@ -1572,14 +1655,20 @@ class AlarmForegroundService : Service() {
     // DISMISSAL AND CLEANUP
     // ============================================================
 
-    private fun stopAlarmAndSelf() {
+    private fun stopAlarmAndSelf(
+        scheduleWakeCheck: Boolean = true
+    ) {
 
         AlarmState.isRinging = false
 
         AlarmState.isSirenPausedForMission = false
 
-        // Schedule the post-dismissal wake-up confirmation.
-        WakeCheckScheduler.schedule(this)
+        // Normal dismissal schedules the wake-up confirmation.
+        if (scheduleWakeCheck) {
+            WakeCheckScheduler.schedule(this)
+        } else {
+            WakeCheckScheduler.cancel(this)
+        }
 
         mainHandler.removeCallbacksAndMessages(null)
 
